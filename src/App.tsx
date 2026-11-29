@@ -15,7 +15,6 @@ import {
   Files,
   Folder,
   FolderOpen,
-  FolderPlus,
   GitBranch,
   GitCompareArrows,
   Layers3,
@@ -35,12 +34,21 @@ import {
 } from "lucide-react";
 import Markdown from "react-markdown";
 import { version as appVersion } from "../package.json";
-import type { ApprovalMode, Session } from "../shared/types";
+import type {
+  ApprovalMode,
+  Change,
+  Session,
+  ToolActivity,
+} from "../shared/types";
 import { api, useStore } from "./lib/store";
 import { workspaceName } from "./lib/utils";
 import { Button } from "./components/ui/button";
+import FileTree from "./components/FileTree";
+import NewWorkspaceButton from "./components/NewWorkspaceButton";
 import Settings from "./components/Settings";
-import type { Change, FileEntry, Preview, ToolActivity } from "./view-types";
+import ToolCard from "./components/ToolCard";
+import type { Preview } from "./view-types";
+
 const CodeView = lazy(() => import("./components/CodeView"));
 const Insights = lazy(() => import("./components/Insights"));
 const Terminal = lazy(() => import("./components/Terminal"));
@@ -57,236 +65,6 @@ function Mark({ small = false }: { small?: boolean }) {
       <path d="M4 13 20 4l16 9-16 9L4 13Z" />
       <path d="m4 22 16 9 16-9M4 31l16 9 16-9" />
     </svg>
-  );
-}
-const toolNames: Record<string, string> = {
-  read_file: "Read file",
-  list_files: "Explore files",
-  search_repository: "Search repository",
-  web_search: "Search the web",
-  fetch_url: "Fetch web page",
-  apply_patch: "Edit file",
-  execute_command: "Run command",
-  run_check: "Run verification check",
-  verify_npm_app: "Verify app launch",
-  git_diff: "Inspect changes",
-};
-function ToolCard({
-  tool,
-  onReview,
-  onPreview,
-}: {
-  tool: ToolActivity;
-  onReview: (tool: ToolActivity) => void;
-  onPreview: (preview: Preview) => void;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const icon =
-    tool.status === "approval" ? (
-      <ShieldCheck size={15} />
-    ) : tool.status === "running" ? (
-      <Loader2 size={15} className="spin" />
-    ) : tool.status === "completed" ? (
-      <Check size={15} />
-    ) : (
-      <X size={15} />
-    );
-  return (
-    <div className={`tool-card tool-${tool.status}`}>
-      <button
-        className="tool-summary"
-        onClick={() => setExpanded(!expanded)}
-        aria-expanded={expanded}
-      >
-        <span className="tool-icon">{icon}</span>
-        <span className="tool-label">{toolNames[tool.name] || tool.name}</span>
-        <code>
-          {String(
-            tool.arguments.path ||
-              tool.arguments.query ||
-              tool.arguments.url ||
-              tool.arguments.command ||
-              "",
-          ).slice(0, 75)}
-        </code>
-        <ChevronDown size={13} className={expanded ? "rotate" : ""} />
-      </button>
-      {expanded && (
-        <pre className="tool-detail">
-          {tool.output || JSON.stringify(tool.arguments, null, 2)}
-        </pre>
-      )}
-      {tool.status === "approval" && (
-        <div className="tool-approval">
-          <span>
-            {tool.name === "apply_patch"
-              ? "A proposed edit is ready for your review."
-              : "Permission needed to run on your machine."}
-          </span>
-          <Button size="sm" onClick={() => onReview(tool)}>
-            Review <ArrowRight size={13} />
-          </Button>
-        </div>
-      )}
-      {tool.preview && tool.status !== "approval" && (
-        <button
-          className="tool-diff-link"
-          onClick={() => onPreview(tool.preview!)}
-        >
-          <GitCompareArrows size={13} /> View diff <ArrowRight size={12} />
-        </button>
-      )}
-    </div>
-  );
-}
-function FileTree({
-  parent = "",
-  depth = 0,
-  onOpen,
-}: {
-  parent?: string;
-  depth?: number;
-  onOpen: (path: string) => void;
-}) {
-  const sessionId = useStore((s) => s.session?.id);
-  const revision = useStore((s) => s.revision);
-  const [entries, setEntries] = useState<FileEntry[]>([]);
-  const [folders, setFolders] = useState<Set<string>>(new Set());
-  const [error, setError] = useState("");
-  useEffect(() => {
-    if (!sessionId) return;
-    let live = true;
-    void api
-      .rpc<FileEntry[]>("files.list", { session_id: sessionId, path: parent })
-      .then((data) => {
-        if (live) {
-          setEntries(data);
-          setError("");
-        }
-      })
-      .catch((e) => {
-        if (live) setError(e.message);
-      });
-    return () => {
-      live = false;
-    };
-  }, [sessionId, parent, revision]);
-  if (error) return <p className="tree-error">{error}</p>;
-  return (
-    <div>
-      {entries.map((entry) => (
-        <div key={entry.path}>
-          <button
-            className="file-row"
-            style={{ paddingLeft: 18 + depth * 14 }}
-            onClick={() =>
-              entry.directory
-                ? setFolders((previous) => {
-                    const next = new Set(previous);
-                    if (next.has(entry.path)) next.delete(entry.path);
-                    else next.add(entry.path);
-                    return next;
-                  })
-                : onOpen(entry.path)
-            }
-          >
-            <span className="file-chevron">
-              {entry.directory &&
-                (folders.has(entry.path) ? (
-                  <ChevronDown size={12} />
-                ) : (
-                  <ChevronRight size={12} />
-                ))}
-            </span>
-            {entry.directory ? <Folder size={15} /> : <FileCode2 size={14} />}
-            <span>{entry.name}</span>
-          </button>
-          {entry.directory && folders.has(entry.path) && (
-            <FileTree parent={entry.path} depth={depth + 1} onOpen={onOpen} />
-          )}
-        </div>
-      ))}
-    </div>
-  );
-}
-function NewWorkspaceButton({ disabled }: { disabled: boolean }) {
-  const [open, setOpen] = useState(false);
-  const [name, setName] = useState("");
-  const [error, setError] = useState("");
-  const [creating, setCreating] = useState(false);
-
-  return (
-    <Dialog.Root
-      open={open}
-      onOpenChange={(next) => {
-        if (creating) return;
-        setOpen(next);
-        setName("");
-        setError("");
-      }}
-    >
-      <Dialog.Trigger className="new-workspace-button" disabled={disabled}>
-        <FolderPlus size={14} /> New folder
-      </Dialog.Trigger>
-      <Dialog.Portal>
-        <Dialog.Overlay className="modal-overlay" />
-        <Dialog.Content className="settings-modal">
-          <Dialog.Title>New workspace folder</Dialog.Title>
-          <Dialog.Description>
-            Create and open a workspace in Documents/Substrate/Projects.
-          </Dialog.Description>
-          <form
-            onSubmit={async (event) => {
-              event.preventDefault();
-              if (creating || !name.trim()) return;
-              setCreating(true);
-              setError("");
-              try {
-                await useStore.getState().createProject(name);
-                setOpen(false);
-              } catch (error) {
-                const message =
-                  error instanceof Error ? error.message : String(error);
-                setError(
-                  message.replace(
-                    /^Error invoking remote method 'project:create': Error: /u,
-                    "",
-                  ),
-                );
-              } finally {
-                setCreating(false);
-              }
-            }}
-          >
-            <label htmlFor="workspace-folder-name">Folder name</label>
-            <div className="key-field">
-              <input
-                id="workspace-folder-name"
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                readOnly={creating}
-                required
-              />
-            </div>
-            {error && (
-              <p className="form-error" role="alert">
-                {error}
-              </p>
-            )}
-            <div className="modal-actions">
-              <Dialog.Close asChild>
-                <Button variant="outline" type="button" disabled={creating}>
-                  Cancel
-                </Button>
-              </Dialog.Close>
-              <Button type="submit" disabled={creating || !name.trim()}>
-                {creating ? "Creating…" : "Create folder"}
-              </Button>
-            </div>
-          </form>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
   );
 }
 
