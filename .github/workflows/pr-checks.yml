@@ -37,23 +37,25 @@ jobs:
         run: |
           npm run check
           npm test
-          node --test tests/release.test.mjs
-      - name: Run scripted context eval
+      - name: Check whether desktop testing is needed
+        id: desktop-changes
         run: |
           # The first parent of GitHub's PR merge commit is the base branch tip.
-          changed=$(git diff --name-only HEAD^1 HEAD -- crates/ Cargo.toml Cargo.lock \
-            tests/ package.json package-lock.json .github/workflows/pr-checks.yml)
-          if [[ -n "$changed" ]]; then
-            npm run eval:context
+          if git diff --quiet --no-renames HEAD^1 HEAD -- . \
+            ':(exclude)README.md' ':(exclude)docs/**' ':(exclude).github/readme/**'; then
+            echo 'needed=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'needed=true' >> "$GITHUB_OUTPUT"
           fi
-      - name: Build Electron bundles
-        run: npx --no-install electron-vite build
-      - name: Smoke test the desktop app
+      - name: Build and smoke test the desktop app
+        if: steps.desktop-changes.outputs.needed == 'true'
         id: desktop
         timeout-minutes: 5
-        run: npm run test:desktop
-      - name: Upload desktop screenshots
-        if: ${{ !cancelled() && (steps.desktop.outcome == 'success' || steps.desktop.outcome == 'failure') }}
+        run: |
+          npx --no-install electron-vite build
+          npm run test:desktop
+      - name: Upload desktop screenshots on failure
+        if: failure() && steps.desktop.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pr-desktop-screenshots

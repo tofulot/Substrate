@@ -35,9 +35,13 @@ npm run test:desktop
 
 `npm run check` checks Electron import boundaries, Rust formatting, Clippy, and TypeScript. `npm test` runs Rust unit tests and Python integration tests against the real Rust server. The desktop smoke test starts Electron and the Rust server and saves screenshots under `test-results/`. To smoke-test a packaged build, set `SUBSTRATE_TEST_EXECUTABLE` to the executable inside its app bundle.
 
-These tests use local HTTP fixtures for SubQ streaming and the Decisions API. They exercise the provider contract, context selection, tool approvals, cancellation, persistence, and desktop IPC without an API key. The [pull request workflow](../.github/workflows/pr-checks.yml) also runs the scripted context evaluation when harness or test inputs change.
+These tests use local HTTP fixtures for SubQ streaming and the Decisions API. They exercise the provider contract, context selection, tool approvals, cancellation, persistence, and desktop IPC without an API key.
+
+The [pull request workflow](../.github/workflows/pr-checks.yml) runs source and harness checks on every PR. It skips the Electron build and desktop smoke test when changes are limited to `README.md`, `docs/`, and `.github/readme/`. Failed desktop runs upload any screenshots they captured.
 
 ## Context evaluation
+
+Run the scripted evaluation locally or use **Actions → Context evaluation → Run workflow** on GitHub.
 
 ```sh
 npm run eval:context
@@ -51,7 +55,7 @@ The suite runs three lookups and two edits on small and large fixture repositori
 
 ## GitHub releases
 
-The [Release macOS workflow](../.github/workflows/release.yml) publishes an Apple Silicon DMG, ZIP, and `SHA256SUMS.txt` for a matching version tag. It runs source checks, Rust and integration tests, a packaged-app smoke test, and installer integrity checks before publishing.
+The [Release macOS workflow](../.github/workflows/release.yml) publishes an Apple Silicon DMG, ZIP, and `SHA256SUMS.txt` for a matching version tag. It runs release metadata tests and version validation before building, then runs source checks, Rust and integration tests, a packaged-app smoke test, and installer integrity checks before publishing.
 
 Set the same version in `package.json`, `package-lock.json`, and `[workspace.package]` in `Cargo.toml`. For example, to prepare version `0.4.0`:
 
