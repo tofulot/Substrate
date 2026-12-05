@@ -435,13 +435,17 @@ impl Verification {
         self.reset();
     }
 
+    /// Whether the run may not complete yet. Caller-supplied required checks
+    /// must pass on the current revision even when nothing was edited.
     fn pending(&self, required_checks: &[String]) -> bool {
-        self.required
-            && (self.passed.is_empty()
-                || !self.failed.is_empty()
-                || required_checks
-                    .iter()
-                    .any(|check| !self.passed.contains(check)))
+        self.unpassed_required(required_checks)
+            || (self.required && (self.passed.is_empty() || !self.failed.is_empty()))
+    }
+
+    fn unpassed_required(&self, required_checks: &[String]) -> bool {
+        required_checks
+            .iter()
+            .any(|check| !self.passed.contains(check))
     }
 
     fn pass(&mut self, command: &str) {
@@ -451,10 +455,7 @@ impl Verification {
     }
 
     fn decline(&mut self, required_checks: &[String]) {
-        self.declined |= self.passed.is_empty()
-            || required_checks
-                .iter()
-                .any(|check| !self.passed.contains(check));
+        self.declined |= self.passed.is_empty() || self.unpassed_required(required_checks);
     }
 
     fn failure(&self) -> Option<&str> {
@@ -616,10 +617,16 @@ async fn loop_run(
                 "\nThe new npm app has no successful dependency and startup verification for its current workspace. Use verify_npm_app after installing dependencies.",
             );
         }
-        if needs_verification {
+        if needs_verification && !verification.required && !needs_npm {
+            instructions.push_str(
+                "\nThe required checks have not passed on the current workspace. Run them before reporting the result. If a check fails, investigate and state the failure. Do not claim completion.",
+            );
+        } else if needs_verification {
             instructions.push_str(
                 "\nVerification is incomplete. Inspect the changes and use run_check to exercise the fix and existing behavior the edit could break. Fix any failure and rerun the relevant checks against the latest code. If verification is blocked, use any permitted alternative or state the blocker. Do not claim completion.",
             );
+        }
+        if needs_verification {
             if !config.required_checks.is_empty() {
                 instructions.push_str(&format!("\nThe required check commands are {}. Request each unpassed command exactly using run_check.", json!(config.required_checks)));
             }
@@ -775,6 +782,8 @@ async fn loop_run(
                         "Verification incomplete. {}",
                         failure.unwrap_or(if needs_npm {
                             "The new npm app still needs dependency and startup verification."
+                        } else if !verification.required {
+                            "The model stopped before the required checks passed."
                         } else {
                             "The model stopped before a check passed on the current changes."
                         })
@@ -994,7 +1003,10 @@ async fn loop_run(
             review.stalled_turns + 1
         };
     }
-    let verification_status = if verification.required || npm_verification.required {
+    let verification_status = if verification.required
+        || npm_verification.required
+        || verification.unpassed_required(&config.required_checks)
+    {
         " The run ended before the model could confirm verification and report the result."
     } else {
         ""
@@ -1397,4 +1409,23 @@ fn verification_preserves_passes_after_decline_on_the_same_revision() {
     assert_eq!(verification.failure(), None);
     verification.ensure_revision("second revision");
     assert!(verification.pending(&required));
+}
+#[test]
+fn required_checks_are_pending_without_an_edit() {
+    let mut verification = Verification::default();
+    let required = ["cargo test".to_string()];
+    verification.ensure_revision("read-only revision");
+    assert!(!verification.required);
+    assert!(verification.pending(&required));
+    assert!(!verification.pending(&[]));
+    verification.fail(&required[0], "The check failed (exit code 1).".into());
+    assert!(verification.pending(&required));
+    assert_eq!(
+        verification.failure(),
+        Some("The check failed (exit code 1).")
+    );
+    verification.pass(&required[0]);
+    assert!(!verification.pending(&required));
+    verification.decline(&required);
+    assert_eq!(verification.failure(), None);
 }
