@@ -191,6 +191,14 @@ export const useStore = create<State>((set, get) => ({
       });
       return;
     }
+    if (
+      restoring &&
+      params.session_id === restoring.id &&
+      get().session?.id !== restoring.id
+    ) {
+      restoring.events.push(event);
+      return;
+    }
     if (params.session_id !== get().session?.id) return;
     if (method === "context.updated" || method === "usage.updated") {
       set((s) => ({ insightsRevision: s.insightsRevision + 1 }));
@@ -283,17 +291,35 @@ async function navigate(load: () => Promise<void>) {
   }
 }
 
+// Events for a session that is being opened arrive while its saved state is
+// still loading. They are held here and replayed once it is active, so a run
+// that finishes during a reload is not left looking busy.
+let restoring: { id: string; events: AgentEvent[] } | null = null;
+
 async function resumeSession(id: string, project?: Project) {
-  // The saved conversation remains readable if its folder has moved or been deleted.
-  const [session, branch] = await Promise.all([
-    api.rpc<Session>("session.resume", { session_id: id }),
-    project
-      ? project.branch
-      : api
-          .rpc<string | null>("git.branch", { session_id: id })
-          .catch(() => null),
-  ]);
-  activateSession(session, branch);
+  const held = { id, events: [] as AgentEvent[] };
+  restoring = held;
+  try {
+    // The saved conversation remains readable if its folder has moved or been deleted.
+    const [session, branch] = await Promise.all([
+      api.rpc<Session>("session.resume", { session_id: id }),
+      project
+        ? project.branch
+        : api
+            .rpc<string | null>("git.branch", { session_id: id })
+            .catch(() => null),
+    ]);
+    activateSession(session, branch);
+    // Replay only what the loaded state doesn't already include.
+    const after = session.event_seq ?? 0;
+    for (const event of held.events) {
+      const seq = event.params.seq;
+      if (typeof seq !== "number" || seq > after)
+        useStore.getState().event(event);
+    }
+  } finally {
+    if (restoring === held) restoring = null;
+  }
 }
 
 async function createSession(project: Project) {

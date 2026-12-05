@@ -27,6 +27,10 @@ const devRg = mac && !process.env.SUBSTRATE_TEST_EXECUTABLE
   : undefined
 const fixtureKey = `fixture-${randomUUID()}`
 const searchKey = `fixture-${randomUUID()}`
+// The model call that streams across a window reload, and its release.
+const heldRound = 9
+let release
+const held = new Promise(resolve => { release = resolve })
 const server = createServer(async (req, res) => {
   let body = ''; for await (const chunk of req) body += chunk
   if (req.headers.authorization !== `Bearer ${fixtureKey}`) {
@@ -48,8 +52,10 @@ const server = createServer(async (req, res) => {
   const context = data.messages[1].content
   expect(context).toContain('Repository snapshot ')
   expect(context).not.toContain('PRIVATE_TEST_SECRET')
-  const source = context.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line)).find(file => file.path === 'hello.ts')
-  expect(source.content).toContain(round >= 3 ? '"substrate"' : '"world"')
+  if (round !== heldRound) {
+    const source = context.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line)).find(file => file.path === 'hello.ts')
+    expect(source.content).toContain(round >= 3 ? '"substrate"' : '"world"')
+  }
   if (round === 1) expect(data.messages.at(-1).content).toContain('hello.ts')
   if (round === 4) expect(JSON.parse(data.messages.at(-1).content)).toMatchObject({ exit_code: 0, stdout: 'Desktop integration verified\n' })
   const rounds = [
@@ -63,7 +69,13 @@ const server = createServer(async (req, res) => {
     ['apply_patch', { path: 'automatic.ts', old_text: 'true', new_text: 'false' }]
   ]
   res.writeHead(200, { 'Content-Type': 'text/event-stream' })
-  if (rounds[round]) {
+  if (round === heldRound) {
+    // Streams part of a reply, then waits until the test releases it.
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Streamed before reload' }, finish_reason: null }] })}\n\n`)
+    await held
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: ' and finished during it.' }, finish_reason: null }] })}\n\n`)
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`)
+  } else if (rounds[round]) {
     const [name, args] = rounds[round]
     res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: `call-${round}`, function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: null }] })}\n\n`)
     res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}\n\n`)
@@ -356,6 +368,21 @@ try {
   await createFolder.click()
   await expect(folderDialog.getByRole('alert')).toContainText('already exists')
   await folderDialog.getByRole('button', { name: 'Cancel' }).click()
+  // Reloading mid-response keeps the streamed text and the running state, and
+  // a run that finishes while the window reloads leaves it idle with the reply.
+  const lastReply = page.locator('.message-assistant').last()
+  await page.getByRole('textbox', { name: 'Message Substrate' }).fill('Finish while the window reloads')
+  await page.getByRole('button', { name: 'Send message' }).click()
+  await expect(lastReply).toContainText('Streamed before reload')
+  await page.reload()
+  await expect(lastReply).toContainText('Streamed before reload')
+  await expect(page.getByRole('button', { name: 'Stop agent' })).toBeVisible()
+  const reloading = page.reload()
+  release()
+  await reloading
+  await expect(lastReply).toContainText('Streamed before reload and finished during it.')
+  await expect(page.getByRole('button', { name: 'Stop agent' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Send message' })).toBeVisible()
   expect(errors).toEqual([])
   await app.close()
   app = await electron.launch(launchOptions)
@@ -368,6 +395,7 @@ try {
   expect(restoredSessionId).toBe(newSession.id)
   console.log('PASS: Electron → preload → Rust → SubQ fixture; project chat history, folder creation, migration, files, approvals, Monaco diff, terminal, persistence and renderer isolation')
 } finally {
+  release()
   await app?.close()
   await new Promise(r => server.close(r))
   await rm(temp, { recursive: true, force: true })

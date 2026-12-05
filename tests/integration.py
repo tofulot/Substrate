@@ -21,6 +21,7 @@ requests = []
 snap_requests = []
 snap_ready = threading.Event()
 stale_ready = threading.Event()
+resume_release = threading.Event()
 
 def call(name, args, index=0):
     encoded = json.dumps(args)
@@ -124,6 +125,8 @@ class Model(BaseHTTPRequestHandler):
                                             'purpose': 'The appended line is present'})
             else:
                 events = [{"choices": [{"delta": {"content": "Large edit verified."}}]}]
+        elif task == 'resume_mid_stream':
+            events = [{"choices": [{"delta": {"content": "reply."}, "finish_reason": None}]}]
         elif task == 'review_once':
             if not outputs:
                 assert body['reasoning_effort'] == 'medium'
@@ -335,6 +338,9 @@ class Model(BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
         try:
+            if task == 'resume_mid_stream':
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"Partial "},"finish_reason":null}]}\n\n'); self.wfile.flush()
+                assert resume_release.wait(timeout=5)
             if task == 'stale' and not outputs:
                 self.wfile.write(b'data: {"choices":[{"delta":{"content":"Preparing edit"},"finish_reason":null}]}\n\n'); self.wfile.flush()
                 assert stale_ready.wait(timeout=5)
@@ -607,6 +613,24 @@ def main():
                 continue
             assert large_replies == ['Large edit verified.'], (label, large_replies)
             assert (large_repo / 'big.txt').read_text().endswith('tail\n')
+        # A window reopened mid-stream gets the text streamed so far and an event
+        # sequence that tells it which later events to apply.
+        midstream = client.rpc('session.create', project=str(repo))['id']
+        for_midstream = lambda params: params.get('session_id') == midstream
+        client.rpc('agent.start', session_id=midstream, task='resume_mid_stream', context_selection='local')
+        first_delta = client.wait('agent.message.delta', for_midstream)
+        reopened = client.rpc('session.resume', session_id=midstream)
+        assert reopened['running'] is True
+        assert reopened['messages'][-1]['role'] == 'assistant'
+        assert reopened['messages'][-1]['content'] == 'Partial '
+        assert reopened['event_seq'] >= first_delta['seq']
+        resume_release.set()
+        later_delta = client.wait('agent.message.delta', for_midstream)
+        completed = client.wait('agent.completed', for_midstream)
+        assert later_delta['seq'] > reopened['event_seq'] and completed['seq'] > later_delta['seq']
+        finished = client.rpc('session.resume', session_id=midstream)
+        assert finished['running'] is False and finished['event_seq'] >= completed['seq']
+        assert [m['content'] for m in finished['messages'] if m['role'] == 'assistant'] == ['Partial reply.']
         # Same-turn and later-turn edits use approved bytes even outside the snapshot.
         chain_repo = directory / 'chained-edits'
         chain_repo.mkdir()
