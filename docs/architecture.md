@@ -41,6 +41,17 @@ The repository context budget defaults to 512 KiB and can be set from 32 KiB to 
 - Subquadratic receives task history, selected source, and tool results for generation. When Snap is used, it receives excerpts from shortlisted files, including some that may be left out of the generation snapshot. Chat Completions requests set `store: false`.
 - The app can fetch public HTTP(S) URLs without a search key. To enable search, save a Brave Search API key in **Settings**. Brave receives the search query. Web results are saved with the conversation and can be sent to Subquadratic as context. See [web retrieval tool limits](protocol.md#web-retrieval-tools).
 
+## Sensitive-source policy
+
+One policy, in `agent-protocol`'s `policy` module, decides which repository content may be sent to a provider automatically. It excludes:
+
+- paths with a sensitive component: `.env*`, `secrets.*`, `credentials.*`, `.git`, `.ssh`, `.aws`, `.azure`, `.gnupg`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `auth.json`, and files ending in `.pem`, `.key`, `.p12`, `.pfx`, `.keystore`, `.jks` or a SQLite database extension
+- any file whose content contains a PEM or PGP private key block
+
+It applies to every automatic path: the repository snapshot and Snap selection excerpts, `read_file` (which refuses and tells the model to ask the user), `search_repository` results, and the `git_diff` tool and post-edit verification diff (which list omitted files by name). `list_files` still shows names.
+
+The one exception is a shell command the user approves. Its exact command line is shown for review before it runs, and its output is sent to the provider as the result. To share a value from an excluded file, the user can also paste it into the conversation.
+
 ## Usage traces
 
 Insights reports selection and generation separately, with timing, context revision, request and response sizes, tool activity, approval waits, and token counts when the provider supplies them. Missing counts appear as unknown. Estimated input tokens use request bytes divided by four. Traces store metadata, while source bodies and conversation contents are stored in separate database records. See [context and trace semantics](protocol.md#context-and-trace-semantics).

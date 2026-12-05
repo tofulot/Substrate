@@ -644,9 +644,7 @@ async fn loop_run(
                 .is_none_or(|(revision, _)| revision != digest)
             {
                 let diff = if verification.required {
-                    agent_tools::git(&root, agent_tools::WORKSPACE_DIFF)
-                        .await
-                        .unwrap_or_default()
+                    agent_tools::workspace_diff(&root).await.unwrap_or_default()
                 } else {
                     String::new()
                 };
