@@ -30,7 +30,7 @@ The transport is UTF-8, newline-delimited JSON-RPC 2.0 over stdin/stdout. Each r
 | `context.history` | `session_id` | latest 30 snapshot summaries |
 | `context.file` | `session_id`, `snapshot_id`, `path` | immutable historical source; snapshot ownership is checked |
 | `usage.get` | `session_id` | latest 200 call traces, 30 run traces, total call count |
-| `files.list` | `session_id`, `path` (empty string for root) | directory entries |
+| `files.list` | `session_id`, `path` (empty string for root), optional `offset` | `{entries, total, next_offset, scan_limited}`: up to 1,000 entries, folders first then by name; page with `offset: next_offset` until it is null |
 | `files.read` | `session_id`, `path` | UTF-8 content |
 | `git.branch` | `session_id` | current branch, or null |
 | `git.status` | `session_id` | changed paths and porcelain statuses |

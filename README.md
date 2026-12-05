@@ -52,3 +52,7 @@ Version tags build the Apple Silicon DMG, ZIP, and SHA-256 checksums. [Release w
 - [Development, testing, and releases](docs/development.md)
 - [Architecture, repository context, and data storage](docs/architecture.md)
 - [Harness protocol](docs/protocol.md)
+
+## License
+
+Substrate is released under the [MIT License](LICENSE). Packaged apps include the license text at `Substrate.app/Contents/Resources/LICENSE`.

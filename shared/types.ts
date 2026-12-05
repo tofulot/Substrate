@@ -37,6 +37,13 @@ export interface FileEntry {
   name: string;
   directory: boolean;
 }
+/** One page of a directory listing from files.list. */
+export interface FilePage {
+  entries: FileEntry[];
+  total: number;
+  next_offset: number | null;
+  scan_limited: boolean;
+}
 export interface Change {
   path: string;
   status: string;
