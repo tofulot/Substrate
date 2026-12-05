@@ -231,8 +231,54 @@ impl Drop for ProcessGroup {
         }
     }
 }
+/// Decodes UTF-8 across read boundaries, holding back an incomplete trailing
+/// sequence until the next chunk arrives. Invalid bytes become U+FFFD.
+#[derive(Default)]
+struct Utf8Stream {
+    pending: Vec<u8>,
+}
+impl Utf8Stream {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut text = String::new();
+        let mut rest = self.pending.as_slice();
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    rest = &[];
+                    break;
+                }
+                Err(error) => {
+                    let (valid, after) = rest.split_at(error.valid_up_to());
+                    // from_utf8 reported this prefix as valid.
+                    text.push_str(std::str::from_utf8(valid).unwrap_or_default());
+                    match error.error_len() {
+                        Some(len) => {
+                            text.push(char::REPLACEMENT_CHARACTER);
+                            rest = &after[len..];
+                        }
+                        // Incomplete sequence at the end: wait for more bytes.
+                        None => {
+                            rest = after;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.pending = rest.to_vec();
+        text
+    }
+    fn finish(&mut self) -> String {
+        let text = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        text
+    }
+}
 async fn drain<R: AsyncRead + Unpin>(mut pipe: R, tx: mpsc::Sender<String>) -> Result<String> {
     let mut output = Vec::new();
+    let mut live = Utf8Stream::default();
     let mut buf = [0u8; 4096];
     loop {
         let n = pipe.read(&mut buf).await?;
@@ -242,10 +288,15 @@ async fn drain<R: AsyncRead + Unpin>(mut pipe: R, tx: mpsc::Sender<String>) -> R
         if output.len() < 64 * 1024 {
             let take = n.min(64 * 1024 - output.len());
             output.extend_from_slice(&buf[..take]);
-            let _ = tx
-                .send(String::from_utf8_lossy(&buf[..take]).to_string())
-                .await;
+            let text = live.push(&buf[..take]);
+            if !text.is_empty() {
+                let _ = tx.send(text).await;
+            }
         }
+    }
+    let tail = live.finish();
+    if !tail.is_empty() {
+        let _ = tx.send(tail).await;
     }
     Ok(String::from_utf8_lossy(&output).to_string())
 }
@@ -598,6 +649,55 @@ pub async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_output_keeps_a_character_split_across_reads() {
+        let mut stream = Utf8Stream::default();
+        let bytes = "café".as_bytes();
+        let (first, second) = bytes.split_at(bytes.len() - 1);
+        assert_eq!(stream.push(first), "caf");
+        assert_eq!(stream.push(second), "é");
+        assert_eq!(stream.finish(), "");
+        // A four-byte character split one byte at a time.
+        let emoji = "🦀".as_bytes();
+        let mut text = String::new();
+        for byte in emoji {
+            text.push_str(&stream.push(std::slice::from_ref(byte)));
+        }
+        assert_eq!(text, "🦀");
+    }
+
+    #[test]
+    fn live_output_replaces_invalid_bytes_without_waiting() {
+        let mut stream = Utf8Stream::default();
+        assert_eq!(stream.push(b"a\xffb"), "a\u{FFFD}b");
+        // A truncated sequence followed by ASCII is invalid, not incomplete.
+        assert_eq!(stream.push(b"\xc3x"), "\u{FFFD}x");
+        // A truncated sequence left at end of stream is flushed as a replacement.
+        assert_eq!(stream.push(b"\xe2\x82"), "");
+        assert_eq!(stream.finish(), "\u{FFFD}");
+    }
+
+    #[tokio::test]
+    async fn drain_streams_split_characters_intact() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let (tx, mut rx) = mpsc::channel(16);
+        let task = tokio::spawn(drain(reader, tx));
+        let bytes = "é".as_bytes();
+        writer.write_all(&bytes[..1]).await.unwrap();
+        writer.flush().await.unwrap();
+        tokio::task::yield_now().await;
+        writer.write_all(&bytes[1..]).await.unwrap();
+        drop(writer);
+        let saved = task.await.unwrap().unwrap();
+        let mut live = String::new();
+        while let Some(chunk) = rx.recv().await {
+            live.push_str(&chunk);
+        }
+        assert_eq!(live, "é");
+        assert_eq!(saved, "é");
+    }
+
     fn root() -> PathBuf {
         let p = std::env::temp_dir().join(format!("substrate-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&p).unwrap();
