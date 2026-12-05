@@ -22,7 +22,7 @@ The server captures repository context, sends it with recent conversation histor
 
 **Ask before acting** requests approval for file edits. **Approve all code edits** applies validated patches automatically, including a patch already waiting for approval. Shell commands in the desktop app require separate approval and run with the user's filesystem and network permissions. Commands have a 120-second timeout, bounded output, and cancellation. The terminal displays command output. Edits go through the agent, and files and diffs are available in a read-only viewer.
 
-File tools resolve paths inside the selected workspace and reject traversal, access to Git internals, and escaping symlinks. Edits to existing files require a current snapshot or tool read. File hashes reject stale edits, including changes made while approval is pending. Sequential patches use the version produced by the last successful edit.
+File tools resolve paths inside the selected workspace and reject traversal, access to Git internals, and escaping symlinks. The Git check applies to the path a name really leads to, including case variants such as `.GIT` and symlinks into `.git`. Reads open the file first, then confirm that the path still leads to that same file inside the workspace, and enforce the size limit on the bytes actually read. Writes go through the canonical parent folder, and an approved edit is cancelled if that folder was replaced while approval was pending. Edits to existing files require a current snapshot or tool read. File hashes reject stale edits, including changes made while approval is pending. Sequential patches use the version produced by the last successful edit.
 
 ## Repository context
 
