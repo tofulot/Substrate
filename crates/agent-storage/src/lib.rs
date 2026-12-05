@@ -381,6 +381,7 @@ mod tests {
                 status: "approval".into(),
                 output: None,
                 preview: None,
+                verification: None,
             }),
         });
         storage.save(&session).await.unwrap();

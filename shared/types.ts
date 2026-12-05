@@ -16,6 +16,11 @@ export interface ToolActivity {
   details_omitted?: boolean;
   /** The diff was left out; fetch it with session.tool. */
   has_preview?: boolean;
+  /** For a check: whether it counted as verification, and why not. */
+  verification?: {
+    status: "passed" | "failed" | "not_counted" | "probe";
+    reason?: string;
+  };
 }
 export interface Message {
   id: string;
