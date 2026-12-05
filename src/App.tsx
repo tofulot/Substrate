@@ -50,6 +50,23 @@ import ToolCard from "./components/ToolCard";
 import type { Preview } from "./view-types";
 
 // The harness accepts tasks of at most this many UTF-8 bytes.
+
+// Explain a diff side that has no text, instead of showing it as empty.
+function diffProblem(preview: Preview | null): string | null {
+  if (!preview) return null;
+  const reasons: Record<string, string> = {
+    binary: "is a binary or non-UTF-8 file",
+    too_large: "is larger than 512 KiB",
+    unreadable: "could not be read",
+  };
+  const problems = [
+    ["The committed version", preview.before_state],
+    ["The working file", preview.after_state],
+  ]
+    .filter(([, state]) => state && reasons[state])
+    .map(([side, state]) => `${side} ${reasons[state!]}.`);
+  return problems.length ? problems.join(" ") : null;
+}
 const MAX_TASK_BYTES = 64_000;
 
 const CodeView = lazy(() => import("./components/CodeView"));
@@ -936,19 +953,27 @@ export default function App() {
                       <X size={14} />
                     </button>
                   </div>
-                  <div className="code-container">
-                    <Suspense
-                      fallback={
-                        <div className="panel-empty">Loading editor…</div>
-                      }
-                    >
-                      <CodeView
-                        path={selected?.path || filePath}
-                        content={selected?.after ?? fileContent ?? ""}
-                        before={selected?.before}
-                      />
-                    </Suspense>
-                  </div>
+                  {diffProblem(selected) ? (
+                    <div className="panel-empty" role="alert">
+                      <FileCode2 size={24} />
+                      <p>This diff can’t be shown.</p>
+                      <small>{diffProblem(selected)}</small>
+                    </div>
+                  ) : (
+                    <div className="code-container">
+                      <Suspense
+                        fallback={
+                          <div className="panel-empty">Loading editor…</div>
+                        }
+                      >
+                        <CodeView
+                          path={selected?.path || filePath}
+                          content={selected?.after ?? fileContent ?? ""}
+                          before={selected?.before}
+                        />
+                      </Suspense>
+                    </div>
+                  )}
                 </>
               ) : tab === "insights" ? (
                 <Suspense
