@@ -232,6 +232,16 @@ export default function Settings() {
             without a search key.
           </p>
           <div className="permission-note">
+            <strong>Where your data goes</strong>
+            <p>
+              Conversations, source snapshots and usage are saved in a local
+              database on this Mac. To work on a task, Substrate sends the task,
+              recent conversation, tool results and selected source to
+              Subquadratic, and asks it not to store the request. With a search
+              key, Brave receives your web search queries.
+            </p>
+          </div>
+          <div className="permission-note">
             <strong>You're in control</strong>
             <p>
               Use the composer to choose whether edits ask for approval. Shell
