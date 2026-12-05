@@ -34,6 +34,11 @@ pub struct Preview {
     pub path: String,
     pub before: String,
     pub after: String,
+    /// Whether the file existed when the patch was proposed. Applying checks
+    /// presence as well as content, so an empty file and no file differ.
+    /// Absent only in records from before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existed: Option<bool>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolActivity {
