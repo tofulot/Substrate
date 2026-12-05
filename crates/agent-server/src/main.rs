@@ -91,7 +91,14 @@ impl Server {
                 Ok(json!(true))
             }
             "models.list" => {
-                let key = self.config.lock().await.key.clone();
+                // A candidate key is tested as given and never stored here.
+                let key = match p["key"].as_str().map(str::trim) {
+                    Some(candidate) if !candidate.is_empty() => {
+                        ensure!(candidate.len() < 8192, "Invalid API key");
+                        candidate.to_owned()
+                    }
+                    _ => self.config.lock().await.key.clone(),
+                };
                 agent_models_list(key).await
             }
             "project.open" => {

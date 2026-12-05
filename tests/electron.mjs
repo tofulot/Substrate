@@ -112,6 +112,13 @@ try {
   expect(encryptedKey.includes(fixtureKey)).toBe(false)
   const encryptedSearchKey = await readFile(join(profile, 'brave-search-key.enc'))
   expect(encryptedSearchKey.includes(searchKey)).toBe(false)
+  // Testing a rejected replacement must leave the saved key in place.
+  await setupPage.getByLabel(/^API key/).fill('rejected-replacement-key')
+  await setupPage.getByRole('button', { name: 'Test connection' }).click()
+  await expect(setupPage.getByText(/HTTP 401/)).toBeVisible()
+  await expect(setupPage.getByLabel(/^API key/)).toHaveValue('rejected-replacement-key')
+  expect((await readFile(join(profile, 'subq-key.enc'))).equals(encryptedKey)).toBe(true)
+  await setupPage.getByLabel(/^API key/).fill('')
   const legacySession = await setupPage.evaluate(project => window.substrate.rpc('session.create', { project }), repo)
   await app.close()
 
