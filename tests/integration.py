@@ -405,6 +405,12 @@ def main():
         assert approval['name'] == 'apply_patch'
         assert (repo / 'hello.txt').read_text() == 'hello'
         assert approval['preview']['after'] == 'hello substrate'
+        # A second harness on the same database must not run crash recovery
+        # against this live job; it refuses to start instead.
+        second = Client(directory, url)
+        assert second.process.wait(timeout=15) != 0
+        assert 'already using' in second.process.stderr.read()
+        assert client.rpc('session.resume', session_id=session)['running'] is True
         client.rpc('tool.approve', session_id=session, tool_id=approval['id'])
         approval = client.wait('tool.approval.required')['tool']
         assert approval['name'] == 'run_check'

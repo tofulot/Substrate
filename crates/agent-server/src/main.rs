@@ -425,6 +425,11 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|| PathBuf::from("."));
             home.join(".substrate/sessions.db")
         });
+    // Hold the database for this process's lifetime before recovery rewrites
+    // jobs that another live harness may still be running.
+    let _database_lock = agent_storage::lock_database(&db, std::time::Duration::from_secs(3))
+        .await
+        .context("Locking session database")?;
     let storage = Storage::open(&db)
         .await
         .context("Opening session database")?;
