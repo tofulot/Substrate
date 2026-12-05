@@ -214,7 +214,7 @@ try {
   // The same holds from a diff preview.
   await page.getByRole('button', { name: 'Files', exact: true }).click()
   await expect(page.locator('.code-container')).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'hello.ts' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'hello.ts', exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Insights', exact: true }).click()
   await expect(page.getByText('Snapshot v3', { exact: true })).toBeVisible()
   await expect(page.getByText('5 model call(s).', { exact: false })).toBeVisible()
