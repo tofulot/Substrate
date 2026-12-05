@@ -30,6 +30,27 @@ pub fn workspace(path: &str) -> Result<PathBuf> {
     ensure!(root.is_dir(), "Select a directory");
     Ok(root)
 }
+/// Whether a path component names Git metadata. Compared without case,
+/// because macOS and Windows volumes usually treat `.GIT` as `.git`.
+fn is_git_dir(component: &std::ffi::OsStr) -> bool {
+    component.to_str().is_some_and(|name| {
+        name.eq_ignore_ascii_case(".git")
+            // Windows also ignores trailing dots and spaces in names.
+            || name.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git")
+    })
+}
+/// Check a canonical (symlink-free) path: it must be inside the workspace
+/// and must not reach Git metadata, whatever name was used to get there.
+fn ensure_confined(root: &Path, canonical: &Path) -> Result<()> {
+    let inside = canonical
+        .strip_prefix(root)
+        .map_err(|_| anyhow::anyhow!("Path escapes the workspace"))?;
+    ensure!(
+        !inside.components().any(|c| is_git_dir(c.as_os_str())),
+        "Git internals are protected"
+    );
+    Ok(())
+}
 pub fn resolve(root: &Path, relative: &str) -> Result<PathBuf> {
     let path = Path::new(relative);
     ensure!(
@@ -42,9 +63,7 @@ pub fn resolve(root: &Path, relative: &str) -> Result<PathBuf> {
         "Path traversal is forbidden"
     );
     ensure!(
-        !path
-            .components()
-            .any(|c| matches!(c, Component::Normal(n) if n == ".git")),
+        !path.components().any(|c| is_git_dir(c.as_os_str())),
         "Git internals are protected"
     );
     let joined = root.join(path);
@@ -57,11 +76,40 @@ pub fn resolve(root: &Path, relative: &str) -> Result<PathBuf> {
         );
         ancestor = ancestor.parent().context("Invalid path")?;
     }
-    ensure!(
-        std::fs::canonicalize(ancestor)?.starts_with(root),
-        "Path escapes the workspace"
-    );
+    // Check where the path really leads, so a symlink to .git or outside the
+    // workspace is refused even when the requested name looks harmless.
+    ensure_confined(root, &std::fs::canonicalize(ancestor)?)?;
     Ok(joined)
+}
+#[cfg(unix)]
+fn same_object(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+#[cfg(not(unix))]
+fn same_object(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    true
+}
+/// Read a workspace file through the object that was actually opened. After
+/// opening, the path is resolved again and must still lead, inside the
+/// workspace, to that same file; the size limit applies to the bytes read,
+/// not to an earlier size check.
+async fn read_confined(root: &Path, file: &Path, limit: u64) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let handle = tokio::fs::File::open(file).await?;
+    let opened = handle.metadata().await?;
+    ensure!(opened.is_file(), "Not a regular file");
+    ensure!(opened.len() <= limit, "File exceeds 512 KiB");
+    let canonical = tokio::fs::canonicalize(file).await?;
+    ensure_confined(root, &canonical)?;
+    ensure!(
+        same_object(&opened, &tokio::fs::metadata(&canonical).await?),
+        "File was replaced while it was being read"
+    );
+    let mut bytes = Vec::new();
+    handle.take(limit + 1).read_to_end(&mut bytes).await?;
+    ensure!(bytes.len() as u64 <= limit, "File exceeds 512 KiB");
+    Ok(bytes)
 }
 pub fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key]
@@ -70,12 +118,7 @@ pub fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 }
 pub async fn read(root: &Path, path: &str) -> Result<String> {
     let file = resolve(root, path)?;
-    ensure!(
-        tokio::fs::metadata(&file).await?.len() <= MAX_FILE,
-        "File exceeds 512 KiB"
-    );
-    tokio::fs::read_to_string(file)
-        .await
+    String::from_utf8(read_confined(root, &file, MAX_FILE).await?)
         .context("Cannot read file as UTF-8")
 }
 async fn read_for_model(root: &Path, args: &Value) -> Result<Value> {
@@ -255,8 +298,14 @@ pub async fn apply(root: &Path, p: &Preview) -> Result<Value> {
     if let Some(parent) = file.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    // Validate again after creating parents to catch external symlink changes.
+    // Validate again after creating parents to catch external symlink changes,
+    // then write through the parent's canonical path so the checked folder
+    // is the one written to.
     let file = resolve(root, &p.path)?;
+    let parent = tokio::fs::canonicalize(file.parent().context("Invalid path")?).await?;
+    ensure_confined(root, &parent)?;
+    let parent_object = tokio::fs::metadata(&parent).await?;
+    let file = parent.join(file.file_name().context("Invalid path")?);
     if p.existed == Some(false) {
         // create_new fails if the destination exists, so a file that appears
         // in the meantime is never overwritten. It needs no hard-link
@@ -293,6 +342,15 @@ pub async fn apply(root: &Path, p: &Preview) -> Result<Value> {
     tokio::fs::write(&temp, &p.after).await?;
     if let Ok(metadata) = tokio::fs::metadata(&file).await {
         tokio::fs::set_permissions(&temp, metadata.permissions()).await?;
+    }
+    // The folder must still be the one that was checked.
+    let unchanged = tokio::fs::canonicalize(&parent).await.ok().as_deref() == Some(&parent)
+        && tokio::fs::metadata(&parent)
+            .await
+            .is_ok_and(|now| same_object(&now, &parent_object));
+    if !unchanged {
+        let _ = tokio::fs::remove_file(&temp).await;
+        anyhow::bail!("The folder changed since approval was requested; edit cancelled");
     }
     tokio::fs::rename(&temp, &file).await?;
     Ok(json!({"path":p.path,"bytes":p.after.len(),"applied":true}))
@@ -1331,6 +1389,74 @@ mod tests {
         std::fs::create_dir_all(&p).unwrap();
         std::fs::canonicalize(p).unwrap()
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_metadata_and_confinement_hold_on_the_effective_path() {
+        use std::os::unix::fs::symlink;
+        let root = root();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(root.join("ok.txt"), "fine").unwrap();
+        // Case and trailing-dot aliases of .git.
+        for path in [".GIT/config", ".Git/HEAD", ".git./config", "sub/.GIT"] {
+            assert!(resolve(&root, path).is_err(), "{path}");
+        }
+        // A harmless-looking name that leads into .git.
+        symlink(root.join(".git"), root.join("meta")).unwrap();
+        let error = resolve(&root, "meta/config").unwrap_err().to_string();
+        assert!(error.contains("Git internals"), "{error}");
+        assert!(read(&root, "meta/config").await.is_err());
+        // A file inside the workspace replaced by a link to outside.
+        let outside =
+            std::env::temp_dir().join(format!("substrate-outside-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&outside, "outside secret").unwrap();
+        std::fs::remove_file(root.join("ok.txt")).unwrap();
+        symlink(&outside, root.join("ok.txt")).unwrap();
+        assert!(read(&root, "ok.txt").await.is_err());
+        std::fs::remove_file(outside).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reads_are_limited_by_the_bytes_actually_read() {
+        let root = root();
+        let file = root.join("big.txt");
+        std::fs::write(&file, "x".repeat(MAX_FILE as usize + 1)).unwrap();
+        assert!(read(&root, "big.txt").await.is_err());
+        // Validation is tied to the opened file: the confined read refuses a
+        // path whose object differs from what was opened.
+        std::fs::write(&file, "small").unwrap();
+        assert_eq!(read_confined(&root, &file, 8).await.unwrap(), b"small");
+        assert!(read_confined(&root, &file, 3).await.is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_approved_edit_is_cancelled_when_its_folder_is_replaced() {
+        use std::os::unix::fs::symlink;
+        let root = root();
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir/a.txt"), "old").unwrap();
+        let approved = preview(
+            &root,
+            &json!({"path":"dir/a.txt","old_text":"old","new_text":"new"}),
+        )
+        .await
+        .unwrap();
+        // During approval the folder becomes a link into .git.
+        std::fs::create_dir_all(root.join(".git/dir")).unwrap();
+        std::fs::write(root.join(".git/dir/a.txt"), "old").unwrap();
+        std::fs::rename(root.join("dir"), root.join("moved")).unwrap();
+        symlink(root.join(".git/dir"), root.join("dir")).unwrap();
+        assert!(apply(&root, &approved).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/dir/a.txt")).unwrap(),
+            "old"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn blocks_escape_and_invalid_args() {
         let p = root();
