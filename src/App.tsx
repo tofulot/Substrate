@@ -229,6 +229,12 @@ export default function App() {
       live = false;
     };
   }, [session?.id, revision, filePath, fileIsOpen]);
+  // Choosing a tab shows that tab's content, closing any open file or diff.
+  function selectTab(next: "files" | "changes" | "insights") {
+    setTab(next);
+    setSelected(null);
+    setFileContent(null);
+  }
   async function openFile(path: string, diff = false, originalPath?: string) {
     if (!session) return;
     try {
@@ -889,25 +895,21 @@ export default function App() {
           <div className="inspector-tabs">
             <button
               className={tab === "files" ? "active" : ""}
-              onClick={() => setTab("files")}
+              onClick={() => selectTab("files")}
             >
               <Files size={14} />
               Files
             </button>
             <button
               className={tab === "changes" ? "active" : ""}
-              onClick={() => setTab("changes")}
+              onClick={() => selectTab("changes")}
             >
               <GitCompareArrows size={14} />
               Changes <span>{changes.length}</span>
             </button>
             <button
               className={tab === "insights" ? "active" : ""}
-              onClick={() => {
-                setTab("insights");
-                setSelected(null);
-                setFileContent(null);
-              }}
+              onClick={() => selectTab("insights")}
             >
               <Activity size={14} />
               Insights
