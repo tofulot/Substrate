@@ -829,7 +829,7 @@ export default function App() {
                 )}
               </span>
               {draftTooLong ? (
-                <span role="status">
+                <span className="draft-limit" role="status">
                   {draftBytes.toLocaleString()} /{" "}
                   {MAX_TASK_BYTES.toLocaleString()} bytes · shorten to send
                 </span>
