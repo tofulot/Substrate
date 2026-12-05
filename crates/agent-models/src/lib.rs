@@ -118,44 +118,77 @@ pub fn parse_usage(usage: &Value) -> TokenUsage {
             .or_else(|| usage["output_tokens_details"]["reasoning_tokens"].as_u64()),
     }
 }
+const SSE_FRAME_LIMIT: usize = 8 * 1024 * 1024;
+// Parses an event stream by line, accepting CRLF, LF or CR line endings as the
+// HTML event-stream grammar does, and dispatches an event on each blank line.
 // Buffer bytes, not lossy UTF-8 chunks: network packets may split Unicode characters.
 #[derive(Default)]
 struct Sse {
     bytes: Vec<u8>,
+    // Data lines of the event being assembled.
+    data: Vec<String>,
+    data_len: usize,
+    // The previous chunk ended in CR, so a leading LF completes that CRLF.
+    after_cr: bool,
 }
 impl Sse {
     fn push(&mut self, chunk: &[u8]) -> Result<Vec<Value>> {
-        self.bytes.extend_from_slice(chunk);
-        ensure!(self.bytes.len() < 8 * 1024 * 1024, "SSE frame too large");
-        let mut out = vec![];
-        loop {
-            let lf = self
-                .bytes
-                .windows(2)
-                .position(|w| w == b"\n\n")
-                .map(|p| (p, 2));
-            let crlf = self
-                .bytes
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|p| (p, 4));
-            let end = lf.into_iter().chain(crlf).min_by_key(|(p, _)| *p);
-            let Some((index, len)) = end else {
-                break;
-            };
-            let frame = String::from_utf8(self.bytes.drain(..index + len).collect())?;
-            let data = frame
-                .lines()
-                .filter_map(|l| l.strip_prefix("data:").map(str::trim_start))
-                .collect::<Vec<_>>()
-                .join("\n");
-            if data == "[DONE]" {
-                out.push(json!({"done":true}));
-            } else if !data.is_empty() {
-                out.push(serde_json::from_str(&data)?);
+        let mut chunk = chunk;
+        if self.after_cr && !chunk.is_empty() {
+            self.after_cr = false;
+            if chunk[0] == b'\n' {
+                chunk = &chunk[1..];
             }
         }
+        self.bytes.extend_from_slice(chunk);
+        let mut out = vec![];
+        let mut start = 0;
+        while let Some(offset) = self.bytes[start..]
+            .iter()
+            .position(|b| *b == b'\n' || *b == b'\r')
+        {
+            let end = start + offset;
+            let mut next = end + 1;
+            if self.bytes[end] == b'\r' {
+                match self.bytes.get(next) {
+                    Some(b'\n') => next += 1,
+                    Some(_) => {}
+                    None => self.after_cr = true,
+                }
+            }
+            let line = std::str::from_utf8(&self.bytes[start..end])?.to_owned();
+            start = next;
+            if let Some(event) = self.line(&line)? {
+                out.push(event);
+            }
+        }
+        self.bytes.drain(..start);
+        ensure!(
+            self.bytes.len() + self.data_len < SSE_FRAME_LIMIT,
+            "SSE frame too large"
+        );
         Ok(out)
+    }
+    fn line(&mut self, line: &str) -> Result<Option<Value>> {
+        if line.is_empty() {
+            let data = std::mem::take(&mut self.data).join("\n");
+            self.data_len = 0;
+            return Ok(if data == "[DONE]" {
+                Some(json!({"done":true}))
+            } else if data.is_empty() {
+                None
+            } else {
+                Some(serde_json::from_str(&data)?)
+            });
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        if field == "data" {
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            self.data_len += value.len() + 1;
+            ensure!(self.data_len < SSE_FRAME_LIMIT, "SSE frame too large");
+            self.data.push(value.to_owned());
+        }
+        Ok(None)
     }
 }
 // The harness owns history locally. Translate its provider-neutral items into the
@@ -466,6 +499,76 @@ mod tests {
             out.extend(s.push(&[*b]).unwrap());
         }
         assert_eq!(out[0]["delta"], "世界");
+    }
+    #[test]
+    fn mixed_line_endings_in_one_event() {
+        let mut s = Sse::default();
+        let events = s
+            .push(b"data: {\"a\":1}\n\r\ndata: {\"b\":2}\r\n\ndata: [DONE]\r\r")
+            .unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["a"], 1);
+        assert_eq!(events[1]["b"], 2);
+        assert_eq!(events[2]["done"], true);
+    }
+    #[test]
+    fn cr_only_lines_and_multi_line_data() {
+        let mut s = Sse::default();
+        let events = s
+            .push(b": comment\revent: delta\rdata: {\"x\":\rdata: 1}\r\r")
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["x"], 1);
+    }
+    #[test]
+    fn crlf_split_across_network_chunks() {
+        let mut s = Sse::default();
+        // CR ends one chunk and its LF starts the next: still one line ending.
+        assert!(s.push(b"data: {\"n\":1}\r").unwrap().is_empty());
+        // The next CR is the blank line that dispatches the event.
+        let events = s.push(b"\n\r").unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["n"], 1);
+        // Its LF arrives next and must not count as a second blank line.
+        let events = s.push(b"\ndata: {\"n\":2}\n\n").unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["n"], 2);
+    }
+    #[test]
+    fn every_byte_split_with_mixed_endings() {
+        let bytes = "data: {\"d\":\"é世\"}\n\r\ndata: {\"d\":2}\r\rdata: [DONE]\r\n\n".as_bytes();
+        let mut s = Sse::default();
+        let mut out = vec![];
+        for b in bytes {
+            out.extend(s.push(&[*b]).unwrap());
+        }
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["d"], "é世");
+        assert_eq!(out[1]["d"], 2);
+        assert_eq!(out[2]["done"], true);
+    }
+    #[test]
+    fn rejects_oversized_frames() {
+        let mut s = Sse::default();
+        s.push(b"data: ").unwrap();
+        let big = vec![b'x'; SSE_FRAME_LIMIT];
+        assert!(s.push(&big).is_err());
+        let mut s = Sse::default();
+        let line = vec![b'y'; 1024 * 1024];
+        let mut failed = false;
+        for _ in 0..9 {
+            let mut chunk = b"data: ".to_vec();
+            chunk.extend_from_slice(&line);
+            chunk.push(b'\n');
+            if s.push(&chunk).is_err() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(
+            failed,
+            "data accumulated across lines must count toward the limit"
+        );
     }
     #[test]
     fn multiple_events() {
