@@ -179,15 +179,17 @@ pub async fn preview(root: &Path, args: &Value) -> Result<Preview> {
     let old = string(args, "old_text")?;
     let new = string(args, "new_text")?;
     ensure!(new.len() as u64 <= MAX_FILE, "Replacement exceeds 512 KiB");
-    let before = if file.exists() {
+    let existed = tokio::fs::symlink_metadata(&file).await.is_ok();
+    let before = if existed {
         read(root, path).await?
     } else {
         String::new()
     };
     let after = if old.is_empty() {
+        // Creates a new file, or fills an existing file that is empty.
         ensure!(
-            !file.exists(),
-            "Empty old_text is allowed only for a new file"
+            before.is_empty(),
+            "Empty old_text is allowed only for a new or empty file"
         );
         new.to_owned()
     } else {
@@ -202,11 +204,24 @@ pub async fn preview(root: &Path, args: &Value) -> Result<Preview> {
         path: path.into(),
         before,
         after,
+        existed: Some(existed),
     })
 }
 pub async fn apply(root: &Path, p: &Preview) -> Result<Value> {
     let file = resolve(root, &p.path)?;
-    let current = if file.exists() {
+    let exists = tokio::fs::symlink_metadata(&file).await.is_ok();
+    match p.existed {
+        Some(false) => ensure!(
+            !exists,
+            "A file appeared at this path since approval was requested; edit cancelled"
+        ),
+        Some(true) => ensure!(
+            exists,
+            "File was removed since approval was requested; edit cancelled"
+        ),
+        None => {}
+    }
+    let current = if exists {
         read(root, &p.path).await?
     } else {
         String::new()
@@ -220,6 +235,38 @@ pub async fn apply(root: &Path, p: &Preview) -> Result<Value> {
     }
     // Validate again after creating parents to catch external symlink changes.
     let file = resolve(root, &p.path)?;
+    if p.existed == Some(false) {
+        // create_new fails if the destination exists, so a file that appears
+        // in the meantime is never overwritten. It needs no hard-link
+        // support, which exFAT, FAT and some network shares lack.
+        use tokio::io::AsyncWriteExt;
+        let mut created = match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)
+            .await
+        {
+            Ok(created) => created,
+            Err(error) => {
+                ensure!(
+                    error.kind() != std::io::ErrorKind::AlreadyExists,
+                    "A file appeared at this path since approval was requested; edit cancelled"
+                );
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = async {
+            created.write_all(p.after.as_bytes()).await?;
+            created.flush().await
+        }
+        .await
+        {
+            drop(created);
+            let _ = tokio::fs::remove_file(&file).await;
+            return Err(error.into());
+        }
+        return Ok(json!({"path":p.path,"bytes":p.after.len(),"applied":true}));
+    }
     let temp = file.with_file_name(format!(".substrate-{}", uuid::Uuid::new_v4()));
     tokio::fs::write(&temp, &p.after).await?;
     if let Ok(metadata) = tokio::fs::metadata(&file).await {
@@ -611,7 +658,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         (
             "apply_patch",
-            "Make one exact replacement or create a new file. Approval follows the current mode.",
+            "Make one exact replacement, or with an empty old_text create a new file or fill an existing empty file. Approval follows the current mode.",
             json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}),
         ),
         (
@@ -835,6 +882,79 @@ pub async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn patches_distinguish_an_empty_file_from_no_file() {
+        let root = root();
+        std::fs::write(root.join("empty.txt"), "").unwrap();
+        // Insert into a known empty file.
+        let fill = preview(
+            &root,
+            &json!({"path":"empty.txt","old_text":"","new_text":"hello\n"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fill.existed, Some(true));
+        apply(&root, &fill).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("empty.txt")).unwrap(),
+            "hello\n"
+        );
+        // An empty old_text still cannot replace a file with content.
+        assert!(
+            preview(
+                &root,
+                &json!({"path":"empty.txt","old_text":"","new_text":"x"})
+            )
+            .await
+            .is_err()
+        );
+
+        // A pending creation is rejected if an empty file appears first.
+        let create = preview(
+            &root,
+            &json!({"path":"new.txt","old_text":"","new_text":"made\n"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(create.existed, Some(false));
+        std::fs::write(root.join("new.txt"), "").unwrap();
+        let error = apply(&root, &create).await.unwrap_err();
+        assert!(error.to_string().contains("appeared"), "{error}");
+        assert_eq!(std::fs::read_to_string(root.join("new.txt")).unwrap(), "");
+
+        // A pending fill is rejected if the empty file is removed first.
+        std::fs::write(root.join("gone.txt"), "").unwrap();
+        let fill = preview(
+            &root,
+            &json!({"path":"gone.txt","old_text":"","new_text":"x"}),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        assert!(
+            apply(&root, &fill)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("removed")
+        );
+
+        // A normal creation still works, with no temporary file left behind.
+        let create = preview(
+            &root,
+            &json!({"path":"dir/made.txt","old_text":"","new_text":"ok"}),
+        )
+        .await
+        .unwrap();
+        apply(&root, &create).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("dir/made.txt")).unwrap(),
+            "ok"
+        );
+        assert_eq!(std::fs::read_dir(root.join("dir")).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn live_output_keeps_a_character_split_across_reads() {
         let mut stream = Utf8Stream::default();
