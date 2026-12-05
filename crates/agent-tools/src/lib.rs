@@ -434,7 +434,41 @@ pub const WORKSPACE_DIFF: &[&str] = &[
 /// The workspace diff against HEAD with sensitive files left out, for any
 /// diff that is sent to a provider.
 pub async fn workspace_diff(root: &Path) -> Result<String> {
-    Ok(policy::filter_diff(&git(root, WORKSPACE_DIFF).await?))
+    let diff = git(root, WORKSPACE_DIFF).await?;
+    // A hunk shows only the lines near a change, so check each file's whole
+    // committed and working content for private key material too.
+    let mut with_keys = std::collections::HashSet::new();
+    for path in policy::diff_paths(&diff) {
+        let committed = git(
+            root,
+            &[
+                "show",
+                "--no-ext-diff",
+                "--no-textconv",
+                &format!("HEAD:./{path}"),
+            ],
+        )
+        .await
+        .unwrap_or_default();
+        let working = match resolve(root, &path) {
+            Ok(file)
+                if tokio::fs::metadata(&file)
+                    .await
+                    .is_ok_and(|meta| meta.is_file() && meta.len() <= 8 * 1024 * 1024) =>
+            {
+                tokio::fs::read(file).await.unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        if policy::contains_private_key(&committed)
+            || policy::contains_private_key(&String::from_utf8_lossy(&working))
+        {
+            with_keys.insert(path);
+        }
+    }
+    Ok(policy::filter_diff_with(&diff, |path| {
+        with_keys.contains(path)
+    }))
 }
 /// Changes inside the workspace folder, with workspace-relative paths. When
 /// the workspace is a subdirectory of a repository, sibling changes are left
@@ -883,6 +917,32 @@ mod tests {
                 .any(|c| c["path"] == "sub dir/file.txt")
         );
         std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_diff_checks_whole_files_for_private_keys() {
+        let root = root();
+        git_sync(&root, &["init", "-q"]);
+        let filler = "line\n".repeat(40);
+        let keyed = format!("-----BEGIN PRIVATE KEY-----\nSYNTHETIC_FAR_SECRET\n{filler}end\n");
+        std::fs::write(root.join("notes.txt"), &keyed).unwrap();
+        std::fs::write(root.join("old.txt"), &keyed).unwrap();
+        std::fs::write(root.join("app.txt"), "public\n").unwrap();
+        git_sync(&root, &["add", "."]);
+        git_sync(&root, &["commit", "-q", "-m", "init"]);
+        // Changes far from the key marker, so no hunk shows it.
+        std::fs::write(root.join("notes.txt"), keyed.replace("end\n", "changed\n")).unwrap();
+        std::fs::write(root.join("old.txt"), format!("{filler}end\n")).unwrap();
+        std::fs::write(root.join("app.txt"), "public changed\n").unwrap();
+
+        let diff = workspace_diff(&root).await.unwrap();
+        assert!(diff.contains("public changed"), "{diff}");
+        assert_eq!(diff.matches("diff --git").count(), 1, "{diff}");
+        assert!(
+            diff.contains("sensitive-source policy: notes.txt, old.txt"),
+            "{diff}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
