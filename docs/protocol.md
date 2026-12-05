@@ -25,12 +25,12 @@ The transport is UTF-8, newline-delimited JSON-RPC 2.0 over stdin/stdout. Each r
 | `config.update` | `model`, optional `max_steps` (1–128 model turns, 64 by default), `context_budget_bytes` (32 KiB–4 MiB) | save non-secret configuration |
 | `config.credentials` | `key` | in-memory credential update; main-process-only, excluded from renderer allowlist |
 | `config.web_search_credentials` | `key` | in-memory Brave Search credential update, excluded from renderer allowlist |
-| `context.get` | `session_id`, optional `snapshot_id` | manifest, current workspace freshness, changed paths, check time; no source bodies |
+| `context.get` | `session_id`, optional `snapshot_id` | manifest, `freshness` (`current`, `stale`, or `unavailable` with `unavailable_reason` when the workspace folder was moved or removed), changed paths, check time; no source bodies |
 | `context.refresh` | `session_id` | capture current source when idle; automatic between agent model turns |
 | `context.history` | `session_id` | latest 30 snapshot summaries |
 | `context.file` | `session_id`, `snapshot_id`, `path` | immutable historical source; snapshot ownership is checked |
 | `usage.get` | `session_id` | latest 200 call traces, 30 run traces, total call count |
-| `files.list` | `session_id`, `path` (empty string for root) | directory entries |
+| `files.list` | `session_id`, `path` (empty string for root), optional `offset` | `{entries, total, next_offset, scan_limited}`: up to 1,000 entries, folders first then by name; page with `offset: next_offset` until it is null |
 | `files.read` | `session_id`, `path` | UTF-8 content |
 | `git.branch` | `session_id` | current branch, or null |
 | `git.status` | `session_id` | changed paths and porcelain statuses |
@@ -58,7 +58,7 @@ Notifications have no `id`. Each agent/tool notification includes `params.sessio
 
 Tools have `approval`, `running`, `completed`, `failed`, or `rejected` status. Approval IDs are scoped to their session and consumed once. Registering an approval waiter precedes publishing its notification. Closing the app cancels jobs; pending approval cards are displayed as interrupted after restoration.
 
-An applied patch or a shell command that changes the workspace inventory requires verification before the run can complete. The agent uses `run_check` with a `command` and a `purpose` describing the behavior under test. The check requires command approval, a successful exit, and an unchanged workspace revision. Obvious no-op commands are rejected. When a trusted local caller supplies `required_checks`, each listed command must pass on the current revision. Edits invalidate prior evidence. A declined supplemental check preserves passing evidence, while an executed failure must be resolved on that revision. The harness discards premature final answers and gives the agent a chance to continue. If the agent stops without passing verification, the run emits `agent.failed`.
+An applied patch or a shell command that changes the workspace inventory requires verification before the run can complete. The agent uses `run_check` with a `command` and a `purpose` describing the behavior under test. The check requires command approval, a successful exit, and an unchanged workspace revision. Obvious no-op commands are rejected. When a trusted local caller supplies `required_checks`, each listed command must pass on the current revision before the run can complete, even when the agent made no edits. Edits invalidate prior evidence. A declined supplemental check preserves passing evidence, while an executed failure must be resolved on that revision. The harness discards premature final answers and gives the agent a chance to continue. If the agent stops without passing verification, the run emits `agent.failed`.
 
 For bug fixes, the harness prompts the model to check both the reported failure and existing behavior the change could break. It asks the model to compare the original and updated implementations when practical and review coverage after a check passes.
 

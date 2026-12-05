@@ -42,6 +42,13 @@ export interface FileEntry {
   name: string;
   directory: boolean;
 }
+/** One page of a directory listing from files.list. */
+export interface FilePage {
+  entries: FileEntry[];
+  total: number;
+  next_offset: number | null;
+  scan_limited: boolean;
+}
 export interface Change {
   path: string;
   status: string;
@@ -138,6 +145,9 @@ export interface ContextSelection {
 export interface ContextState {
   snapshot: ContextSnapshot | null;
   stale: boolean;
+  /** "unavailable" when the workspace folder can't be read, e.g. it moved. */
+  freshness?: "current" | "stale" | "unavailable";
+  unavailable_reason?: string;
   changed_paths: string[];
   checked_at: number;
 }
