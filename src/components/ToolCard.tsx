@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { api, useStore } from "../lib/store";
 import {
+  AlertTriangle,
   ArrowRight,
   Check,
   ChevronDown,
@@ -49,18 +50,24 @@ export default function ToolCard({
     return loaded;
   }
   const shown = full ?? tool;
+  // A check can exit 0 and still not count as verification.
+  const notCounted = tool.verification?.status === "not_counted";
   const icon =
     tool.status === "approval" ? (
       <ShieldCheck size={15} />
     ) : tool.status === "running" ? (
       <Loader2 size={15} className="spin" />
+    ) : notCounted ? (
+      <AlertTriangle size={15} />
     ) : tool.status === "completed" ? (
       <Check size={15} />
     ) : (
       <X size={15} />
     );
   return (
-    <div className={`tool-card tool-${tool.status}`}>
+    <div
+      className={`tool-card tool-${notCounted ? "unverified" : tool.status}`}
+    >
       <button
         className="tool-summary"
         onClick={() => {
@@ -83,6 +90,16 @@ export default function ToolCard({
         </code>
         <ChevronDown size={13} className={expanded ? "rotate" : ""} />
       </button>
+      {tool.verification && tool.verification.status !== "passed" && (
+        <p className="tool-verification" role="note">
+          {tool.verification.status === "not_counted"
+            ? "Exited successfully but didn’t count as verification. "
+            : tool.verification.status === "failed"
+              ? "Didn’t pass verification. "
+              : ""}
+          {tool.verification.reason}
+        </p>
+      )}
       {expanded && (
         <pre className="tool-detail">
           {shown.output || JSON.stringify(shown.arguments, null, 2)}

@@ -502,6 +502,15 @@ def main():
         assert [m['content'] for m in behavior_messages if m['role'] == 'assistant'] == ['The boundary case passed.']
         assert [m['tool']['status'] for m in behavior_messages
                 if m.get('tool', {}).get('name') == 'run_check'] == ['failed', 'completed', 'completed', 'completed']
+        # The card records whether each check counted: the one that rewrote
+        # result.txt exited 0 but did not verify the workspace.
+        outcomes = [m['tool'].get('verification') for m in behavior_messages
+                    if m.get('tool', {}).get('name') == 'run_check']
+        assert [o['status'] for o in outcomes] == ['failed', 'passed', 'not_counted', 'passed'], outcomes
+        assert outcomes[0]['reason'] == 'The check failed (exit code 1).'
+        assert 'Workspace files changed during the check' in outcomes[2]['reason']
+        assert any(e.get('method') == 'tool.updated' and e['params']['tool'].get('verification', {}).get('status') == 'not_counted'
+                   for e in client.events)
         assert not any('False completion.' in json.dumps(e) for e in client.events)
         # Same-turn and later-turn edits use approved bytes even outside the snapshot.
         chain_repo = directory / 'chained-edits'

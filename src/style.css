@@ -1029,8 +1029,17 @@ select:focus {
   color: #899b68;
 }
 .tool-failed .tool-icon,
-.tool-rejected .tool-icon {
+.tool-rejected .tool-icon,
+.tool-unverified .tool-icon {
   color: #be9a83;
+}
+.tool-verification {
+  margin: 0;
+  border-top: 1px solid #e6eadb;
+  padding: 8px 12px;
+  font-size: 10px;
+  color: #9a7b66;
+  overflow-wrap: anywhere;
 }
 .tool-approval {
   background: #f1f5e7;

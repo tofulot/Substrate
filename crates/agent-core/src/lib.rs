@@ -2,8 +2,8 @@ mod history;
 
 use agent_models::{DECISION_MODEL, ModelProvider, ModelRequest};
 use agent_protocol::{
-    ApprovalMode, CallTrace, ContextSelection, Message, MissedFile, ModelMetrics, RunTrace,
-    Session, ToolActivity,
+    ApprovalMode, CallTrace, CheckVerification, ContextSelection, Message, MissedFile,
+    ModelMetrics, RunTrace, Session, ToolActivity,
 };
 use agent_runtime::Runtime;
 use agent_storage::Storage;
@@ -964,6 +964,29 @@ async fn loop_run(
                     };
                     state.fail(&command, message);
                 }
+                // Show on the tool card whether this check counted, since a
+                // command can exit 0 and still not verify the workspace.
+                if !rejected {
+                    let outcome = if probe {
+                        CheckVerification {
+                            status: "probe".into(),
+                            reason: Some(
+                                "Exploratory check; it doesn't count as verification.".into(),
+                            ),
+                        }
+                    } else if accepted {
+                        CheckVerification {
+                            status: "passed".into(),
+                            reason: None,
+                        }
+                    } else {
+                        CheckVerification {
+                            status: if passed { "not_counted" } else { "failed" }.into(),
+                            reason: state.failed.get(&command).cloned(),
+                        }
+                    };
+                    publish_verification(session, storage, runtime, name, outcome).await?;
+                }
                 if !rejected && let Some(args) = check_args {
                     state.record(&command, probe, &args, &result);
                 }
@@ -1003,6 +1026,33 @@ async fn loop_run(
         "Stopped after {} model turns.{verification_status}",
         config.max_steps,
     )
+}
+/// Attach a check's verification outcome to its tool card, persist it and
+/// publish the updated card. The card is the latest one with this tool name,
+/// because tools in a turn run one at a time.
+async fn publish_verification(
+    session: &mut Session,
+    storage: &Storage,
+    runtime: &Runtime,
+    name: &str,
+    outcome: CheckVerification,
+) -> Result<()> {
+    let Some(tool) = session
+        .messages
+        .iter_mut()
+        .rev()
+        .filter_map(|message| message.tool.as_mut())
+        .find(|tool| tool.name == name)
+    else {
+        return Ok(());
+    };
+    tool.verification = Some(outcome);
+    let tool = tool.clone();
+    storage.save(session).await?;
+    runtime
+        .emit("tool.updated", json!({"session_id":session.id,"tool":tool}))
+        .await;
+    Ok(())
 }
 struct ToolContext<'a> {
     root: &'a std::path::Path,
@@ -1079,6 +1129,7 @@ async fn run_tool(
         .into(),
         output: None,
         preview,
+        verification: None,
     };
     let index = session.messages.len();
     session.messages.push(Message {

@@ -51,6 +51,18 @@ pub struct ToolActivity {
     pub output: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<Preview>,
+    /// For a check, whether it counted as verification. A command can exit
+    /// successfully and still not count, for example when it changed the
+    /// workspace it was checking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<CheckVerification>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CheckVerification {
+    /// `passed`, `failed`, `not_counted` or `probe`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {

@@ -49,6 +49,7 @@ Notifications have no `id`. Each agent/tool notification includes `params.sessio
 - `tool.started`: `tool`
 - `tool.output.delta`: `tool_id`, `delta`
 - `tool.completed`: `tool` including final status and bounded output
+- `tool.updated`: `tool` after a check is evaluated. `tool.verification.status` is `passed`, `failed`, `not_counted` (the command exited 0 but did not count, for example because it changed the workspace) or `probe`, with a `reason` when it did not count. `status` still reflects the process exit
 - `agent.completed`
 - `agent.failed`: `message`
 - `agent.interrupted`: `message`
