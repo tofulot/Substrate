@@ -785,6 +785,10 @@ select:focus {
   padding: 0;
   font-size: 9px;
 }
+/* The size warning stays visible even where the shortcut hint is hidden. */
+.composer-caption > .draft-limit {
+  color: #b5533c;
+}
 .caption-dot {
   margin: 0 2px;
 }
@@ -1662,7 +1666,7 @@ select:focus {
   .with-panel .welcome h1 {
     font-size: 41px;
   }
-  .with-panel .composer-caption > span:last-child {
+  .with-panel .composer-caption > span:last-child:not(.draft-limit) {
     display: none;
   }
 }
