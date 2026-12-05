@@ -165,7 +165,7 @@ try {
     await expect(page.getByRole('button', { name: 'Send message' })).toBeDisabled()
     await expect(page.getByText(/64.?00[12] \/ 64.?000 bytes/)).toBeVisible()
     await composer.press('Enter')
-    await expect(page.getByRole('alert')).toContainText(/Shorten it to 64.?000 bytes or fewer/)
+    await expect(page.locator('.error-banner')).toContainText(/Shorten it to 64.?000 bytes or fewer/)
     await expect(composer).toHaveValue(oversized)
     await page.getByRole('button', { name: 'Dismiss error' }).click()
   }
