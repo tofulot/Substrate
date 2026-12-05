@@ -49,6 +49,9 @@ import Settings from "./components/Settings";
 import ToolCard from "./components/ToolCard";
 import type { Preview } from "./view-types";
 
+// The harness accepts tasks of at most this many UTF-8 bytes.
+const MAX_TASK_BYTES = 64_000;
+
 const CodeView = lazy(() => import("./components/CodeView"));
 const Insights = lazy(() => import("./components/Insights"));
 const Terminal = lazy(() => import("./components/Terminal"));
@@ -226,12 +229,16 @@ export default function App() {
       live = false;
     };
   }, [session?.id, revision, filePath, fileIsOpen]);
-  async function openFile(path: string, diff = false) {
+  async function openFile(path: string, diff = false, originalPath?: string) {
     if (!session) return;
     try {
       if (diff) {
         setSelected(
-          await api.rpc<Preview>("git.file", { session_id: session.id, path }),
+          await api.rpc<Preview>("git.file", {
+            session_id: session.id,
+            path,
+            original_path: originalPath,
+          }),
         );
         setFileContent(null);
       } else {
@@ -263,7 +270,20 @@ export default function App() {
       setApproving(false);
     }
   }
+  const draftBytes = useMemo(
+    () => new TextEncoder().encode(draft.trim()).length,
+    [draft],
+  );
+  const draftTooLong = draftBytes > MAX_TASK_BYTES;
   function submit() {
+    if (draftTooLong) {
+      useStore
+        .getState()
+        .setError(
+          `This message is ${draftBytes.toLocaleString()} bytes. Shorten it to ${MAX_TASK_BYTES.toLocaleString()} bytes or fewer.`,
+        );
+      return;
+    }
     if (
       !draft.trim() ||
       running ||
@@ -281,9 +301,19 @@ export default function App() {
       return;
     }
     const task = draft.trim();
+    const key = draftKey;
     setDraft("");
     stick.current = true;
-    void useStore.getState().send(task);
+    void useStore
+      .getState()
+      .send(task)
+      .then((started) => {
+        // Restore the prompt if the start failed, unless a new one was typed.
+        if (!started)
+          setDrafts((current) =>
+            current[key] ? current : { ...current, [key]: task },
+          );
+      });
   }
   const searchTerm = query.trim().toLowerCase();
   const projectGroups = useMemo(() => {
@@ -464,8 +494,8 @@ export default function App() {
           <div className="local-note">
             <span className="tiny-orbit" />
             <div>
-              <strong>Built on your machine.</strong>
-              <span>Conversations stay local.</span>
+              <strong>Chats are saved on this Mac.</strong>
+              <span>Tasks and selected code go to Subquadratic.</span>
             </div>
           </div>
           <button
@@ -778,6 +808,7 @@ export default function App() {
                     className="send-button"
                     disabled={
                       !draft.trim() ||
+                      draftTooLong ||
                       starting ||
                       navigationDisabled ||
                       changingApprovalMode
@@ -801,10 +832,17 @@ export default function App() {
                   </button>
                 )}
               </span>
-              <span>
-                ↵ to send <span className="caption-dot">·</span> shift ↵ for a
-                new line
-              </span>
+              {draftTooLong ? (
+                <span className="draft-limit" role="status">
+                  {draftBytes.toLocaleString()} /{" "}
+                  {MAX_TASK_BYTES.toLocaleString()} bytes · shorten to send
+                </span>
+              ) : (
+                <span>
+                  ↵ to send <span className="caption-dot">·</span> shift ↵ for a
+                  new line
+                </span>
+              )}
             </div>
           </div>
         </section>
@@ -881,7 +919,11 @@ export default function App() {
                 <>
                   <div className="editor-path">
                     <File size={13} />
-                    <span>{selected?.path || filePath}</span>
+                    <span>
+                      {selected?.original_path
+                        ? `${selected.original_path} → ${selected.path}`
+                        : selected?.path || filePath}
+                    </span>
                     <button
                       className="icon-button"
                       title="Back to files"
@@ -943,10 +985,16 @@ export default function App() {
                       <button
                         className="change-row"
                         key={change.path}
-                        onClick={() => void openFile(change.path, true)}
+                        onClick={() =>
+                          void openFile(change.path, true, change.original_path)
+                        }
                       >
                         <FileCode2 size={14} />
-                        <span>{change.path}</span>
+                        <span>
+                          {change.original_path
+                            ? `${change.original_path} → ${change.path}`
+                            : change.path}
+                        </span>
                         <code>{change.status}</code>
                       </button>
                     ))

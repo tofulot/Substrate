@@ -112,6 +112,13 @@ try {
   expect(encryptedKey.includes(fixtureKey)).toBe(false)
   const encryptedSearchKey = await readFile(join(profile, 'brave-search-key.enc'))
   expect(encryptedSearchKey.includes(searchKey)).toBe(false)
+  // Testing a rejected replacement must leave the saved key in place.
+  await setupPage.getByLabel(/^API key/).fill('rejected-replacement-key')
+  await setupPage.getByRole('button', { name: 'Test connection' }).click()
+  await expect(setupPage.getByText(/HTTP 401/)).toBeVisible()
+  await expect(setupPage.getByLabel(/^API key/)).toHaveValue('rejected-replacement-key')
+  expect((await readFile(join(profile, 'subq-key.enc'))).equals(encryptedKey)).toBe(true)
+  await setupPage.getByLabel(/^API key/).fill('')
   const legacySession = await setupPage.evaluate(project => window.substrate.rpc('session.create', { project }), repo)
   await app.close()
 
@@ -158,6 +165,17 @@ try {
   await expect(page.locator('.monaco-editor')).toBeVisible()
   await page.getByRole('button', { name: 'Toggle terminal' }).click()
   await expect(page.locator('.xterm-screen')).toBeVisible()
+  // Oversized drafts are kept in the composer instead of being sent and lost.
+  const composer = page.getByRole('textbox', { name: 'Message Substrate' })
+  for (const oversized of ['a'.repeat(64001), 'é'.repeat(32001)]) {
+    await composer.fill(oversized)
+    await expect(page.getByRole('button', { name: 'Send message' })).toBeDisabled()
+    await expect(page.getByText(/64.?00[12] \/ 64.?000 bytes/)).toBeVisible()
+    await composer.press('Enter')
+    await expect(page.locator('.error-banner')).toContainText(/Shorten it to 64.?000 bytes or fewer/)
+    await expect(composer).toHaveValue(oversized)
+    await page.getByRole('button', { name: 'Dismiss error' }).click()
+  }
   await page.getByRole('textbox', { name: 'Message Substrate' }).fill('Update hello and verify it')
   await page.getByRole('button', { name: 'Send message' }).click()
   await page.getByRole('button', { name: 'Review', exact: true }).click()

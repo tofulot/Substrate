@@ -31,6 +31,14 @@ class Model(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        if self.path != '/v1/models':
+            self.send_response(404); self.end_headers(); return
+        if self.headers.get('Authorization') != 'Bearer fixture-key':
+            self.send_response(401); self.end_headers(); return
+        self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers()
+        self.wfile.write(json.dumps({'data': [{'id': 'subq-savant-1.4'}]}).encode())
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         assert self.headers['Authorization'] == 'Bearer fixture-key'
@@ -387,6 +395,14 @@ def main():
         (repo / 'ignored.txt').write_text('ignored-source-data')
         client = Client(directory, url)
         assert client.rpc('config.get')['max_steps'] == 64
+        # Testing a candidate key uses it once and leaves the saved key in place.
+        try:
+            client.rpc('models.list', key='rejected-replacement-key')
+            raise AssertionError('rejected key was accepted')
+        except RuntimeError as error:
+            assert 'HTTP 401' in str(error), error
+        assert [m['id'] for m in client.rpc('models.list')] == ['subq-savant-1.4']
+        assert client.rpc('models.list', key='fixture-key')[0]['id'] == 'subq-savant-1.4'
         project = client.rpc('project.open', path=str(repo))
         session = client.rpc('session.create', project=project['path'])['id']
         baseline = client.rpc('context.get', session_id=session)['snapshot']
@@ -405,6 +421,12 @@ def main():
         assert approval['name'] == 'apply_patch'
         assert (repo / 'hello.txt').read_text() == 'hello'
         assert approval['preview']['after'] == 'hello substrate'
+        # A second harness on the same database must not run crash recovery
+        # against this live job; it refuses to start instead.
+        second = Client(directory, url)
+        assert second.process.wait(timeout=15) != 0
+        assert 'already using' in second.process.stderr.read()
+        assert client.rpc('session.resume', session_id=session)['running'] is True
         client.rpc('tool.approve', session_id=session, tool_id=approval['id'])
         approval = client.wait('tool.approval.required')['tool']
         assert approval['name'] == 'run_check'

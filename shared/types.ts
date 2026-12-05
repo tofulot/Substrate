@@ -36,6 +36,8 @@ export interface FileEntry {
 export interface Change {
   path: string;
   status: string;
+  /** Source path of a rename or copy. */
+  original_path?: string;
 }
 export interface Config {
   model: string;
