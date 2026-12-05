@@ -315,6 +315,18 @@ try {
   await originalChat.click()
   await expect(originalChat).toHaveAttribute('aria-current', 'true')
   await expect(page.locator('.message-assistant').last()).toContainText('Applied the code edit.')
+  // Another tool switches the branch and edits a tracked file while the chat
+  // stays open; opening Changes shows the new Git state.
+  execFileSync('git', ['-C', repo, 'checkout', '-qb', 'outside-edit'])
+  execFileSync('git', ['-C', repo, 'add', '-A'])
+  execFileSync('git', ['-C', repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Outside'])
+  await writeFile(join(repo, 'hello.ts'), 'export const hello = "outside"\n')
+  const changesTab = page.getByRole('button', { name: 'Changes', exact: false })
+  if (!(await changesTab.isVisible())) await page.getByRole('button', { name: 'Toggle file panel' }).click()
+  await changesTab.click()
+  await expect(page.getByText('outside-edit', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'hello.ts M' })).toBeVisible()
+  await expect(page.getByRole('button', { name: /^automatic\.ts/ })).toHaveCount(0)
   await expect(page.getByRole('textbox', { name: 'Message Substrate' })).toHaveValue('')
   await page.getByRole('button', { name: 'Search chat history' }).click()
   await newProjectChats.getByRole('button', { name: 'New conversation' }).first().click()

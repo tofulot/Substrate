@@ -209,11 +209,27 @@ export default function App() {
     setChanges([]);
     setApproval(null);
   }, [session?.id]);
+  // Another tool can switch branches or edit files while a chat is open, so
+  // Git state is read again when the window regains focus and whenever the
+  // Changes tab is opened, as well as after each agent revision.
+  const [gitCheck, setGitCheck] = useState(0);
+  useEffect(() => {
+    const recheck = () => {
+      if (document.visibilityState === "visible") setGitCheck((n) => n + 1);
+    };
+    window.addEventListener("focus", recheck);
+    document.addEventListener("visibilitychange", recheck);
+    return () => {
+      window.removeEventListener("focus", recheck);
+      document.removeEventListener("visibilitychange", recheck);
+    };
+  }, []);
   useEffect(() => {
     if (!session) return;
+    const id = session.id;
     let live = true;
     void api
-      .rpc<Change[]>("git.status", { session_id: session.id })
+      .rpc<Change[]>("git.status", { session_id: id })
       .then((data) => {
         if (live) {
           setChanges(data);
@@ -223,10 +239,23 @@ export default function App() {
       .catch((e) => {
         if (live) setGitError(e.message);
       });
+    void api
+      .rpc<string | null>("git.branch", { session_id: id })
+      .catch(() => null)
+      .then((branch) => {
+        if (!live) return;
+        useStore.setState((state) =>
+          state.session?.id === id &&
+          state.project &&
+          state.project.branch !== branch
+            ? { project: { ...state.project, branch } }
+            : {},
+        );
+      });
     return () => {
       live = false;
     };
-  }, [session?.id, revision]);
+  }, [session?.id, revision, gitCheck]);
   const fileIsOpen = fileContent !== null;
   useEffect(() => {
     if (!session || !filePath || !fileIsOpen) return;
@@ -249,6 +278,7 @@ export default function App() {
   // Choosing a tab shows that tab's content, closing any open file or diff.
   function selectTab(next: "files" | "changes" | "insights") {
     setTab(next);
+    if (next === "changes") setGitCheck((n) => n + 1);
     setSelected(null);
     setFileContent(null);
   }
