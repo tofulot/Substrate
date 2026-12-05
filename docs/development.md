@@ -37,7 +37,7 @@ npm run test:desktop
 
 These tests use local HTTP fixtures for SubQ streaming and the Decisions API. They exercise the provider contract, context selection, tool approvals, cancellation, persistence, and desktop IPC without an API key.
 
-The [pull request workflow](../.github/workflows/pr-checks.yml) runs source and harness checks on every PR. It skips the Electron build and desktop smoke test when changes are limited to `README.md`, `docs/`, and `.github/readme/`. Failed desktop runs upload any screenshots they captured.
+The [pull request workflow](../.github/workflows/pr-checks.yml) runs source and harness checks and the release metadata tests on every PR. It skips the Electron build and desktop smoke test when changes are limited to `README.md`, `docs/`, and `.github/readme/`. Failed desktop runs upload any screenshots they captured.
 
 ## Context evaluation
 

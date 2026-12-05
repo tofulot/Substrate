@@ -114,11 +114,20 @@ impl Storage {
             }
         }
         // A crashed stream cannot report a trustworthy duration or final usage.
-        for table in ["call_traces", "run_traces"] {
-            let rows: Vec<String> =
-                sqlx::query_scalar(&format!("SELECT data FROM {table} WHERE status='running'"))
-                    .fetch_all(&self.pool)
-                    .await?;
+        // Static statements per table keep these queries free of dynamic SQL.
+        for (table, select, update) in [
+            (
+                "call_traces",
+                "SELECT data FROM call_traces WHERE status='running'",
+                "UPDATE call_traces SET status='interrupted',data=? WHERE id=?",
+            ),
+            (
+                "run_traces",
+                "SELECT data FROM run_traces WHERE status='running'",
+                "UPDATE run_traces SET status='interrupted',data=? WHERE id=?",
+            ),
+        ] {
+            let rows: Vec<String> = sqlx::query_scalar(select).fetch_all(&self.pool).await?;
             for row in rows {
                 let mut value: serde_json::Value = serde_json::from_str(&row)?;
                 value["status"] = serde_json::json!("interrupted");
@@ -126,13 +135,11 @@ impl Storage {
                     // Recovery time is not the time the original process stopped.
                     value["ended_at"] = serde_json::Value::Null;
                 }
-                sqlx::query(&format!(
-                    "UPDATE {table} SET status='interrupted',data=? WHERE id=?"
-                ))
-                .bind(value.to_string())
-                .bind(value["id"].as_str())
-                .execute(&self.pool)
-                .await?;
+                sqlx::query(update)
+                    .bind(value.to_string())
+                    .bind(value["id"].as_str())
+                    .execute(&self.pool)
+                    .await?;
             }
         }
         Ok(())
@@ -305,6 +312,27 @@ mod tests {
         assert!(error.to_string().contains("already using"), "{error}");
         drop(first);
         let _second = lock_database(&db, wait).await.unwrap();
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bundled_sqlite_includes_the_rustsec_2026_0459_fix() {
+        let root = std::env::temp_dir().join(format!("substrate-storage-{}", uuid::Uuid::new_v4()));
+        let storage = Storage::open(&root.join("data.db")).await.unwrap();
+        let version: String = sqlx::query_scalar("SELECT sqlite_version()")
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+        let parts: Vec<u32> = version
+            .split('.')
+            .map(|part| part.parse().unwrap())
+            .collect();
+        assert!(
+            parts.as_slice() >= [3, 54, 0].as_slice(),
+            "linked SQLite {version} predates the RUSTSEC-2026-0459 fix in 3.54.0"
+        );
+
+        storage.pool.close().await;
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
