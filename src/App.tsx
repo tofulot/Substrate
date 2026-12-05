@@ -1,4 +1,12 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
   Activity,
@@ -47,6 +55,7 @@ import FileTree from "./components/FileTree";
 import NewWorkspaceButton from "./components/NewWorkspaceButton";
 import Settings from "./components/Settings";
 import ToolCard from "./components/ToolCard";
+import { useReturnFocus } from "./lib/useReturnFocus";
 import type { Preview } from "./view-types";
 
 // The harness accepts tasks of at most this many UTF-8 bytes.
@@ -135,6 +144,13 @@ export default function App() {
   const activeApproval = approval
     ? session?.messages.find((m) => m.tool?.id === approval.id)?.tool
     : undefined;
+  const approvalOpen = !!activeApproval && activeApproval.status === "approval";
+  // Back to the Review button that opened it; once that card is resolved and
+  // the button is gone, to the composer.
+  const returnApprovalFocus = useReturnFocus(
+    approvalOpen,
+    useCallback(() => input.current, []),
+  );
   useEffect(() => {
     const off = api?.onEvent((e) => useStore.getState().event(e));
     void useStore.getState().init();
@@ -286,6 +302,8 @@ export default function App() {
         session_id: session.id,
         tool_id: activeApproval.id,
       });
+      // The card's Review button goes away once the tool is resolved.
+      returnApprovalFocus.forget();
       setApproval(null);
     } catch (e) {
       useStore.getState().setError(e);
@@ -1063,7 +1081,7 @@ export default function App() {
       )}
       <Settings />
       <Dialog.Root
-        open={!!activeApproval && activeApproval.status === "approval"}
+        open={approvalOpen}
         onOpenChange={(open) => {
           if (!open) setApproval(null);
         }}
@@ -1072,6 +1090,7 @@ export default function App() {
           <Dialog.Overlay className="modal-overlay" />
           <Dialog.Content
             className={`approval-modal ${activeApproval?.preview ? "approval-diff" : ""}`}
+            onCloseAutoFocus={returnApprovalFocus}
           >
             <div className="modal-top">
               <span className="eyebrow">

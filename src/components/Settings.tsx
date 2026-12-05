@@ -3,10 +3,14 @@ import { useEffect, useState } from "react";
 import { Check, KeyRound, LockKeyhole, Loader2, X } from "lucide-react";
 import { api, useStore } from "../lib/store";
 import { Button } from "./ui/button";
+import { useReturnFocus } from "../lib/useReturnFocus";
 import type { Config } from "../../shared/types";
 
 const DEFAULT_MODEL_TURNS = 64;
 const MAX_MODEL_TURNS = 128;
+
+const settingsFallback = () =>
+  document.querySelector<HTMLElement>(".settings-row");
 
 export default function Settings() {
   const open = useStore((s) => s.settings);
@@ -119,6 +123,8 @@ export default function Settings() {
       setBusy(false);
     }
   }
+  // Back to the control that opened Settings, or else the sidebar button.
+  const returnFocus = useReturnFocus(open, settingsFallback);
   return (
     <Dialog.Root
       open={open}
@@ -133,7 +139,10 @@ export default function Settings() {
     >
       <Dialog.Portal>
         <Dialog.Overlay className="modal-overlay" />
-        <Dialog.Content className="settings-modal">
+        <Dialog.Content
+          className="settings-modal"
+          onCloseAutoFocus={returnFocus}
+        >
           <div className="modal-top">
             <span className="eyebrow">YOUR WORKSPACE, YOUR WAY</span>
             <Dialog.Close className="icon-button" aria-label="Close settings">
