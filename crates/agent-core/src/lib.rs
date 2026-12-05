@@ -397,13 +397,87 @@ pub async fn run(
     }
     result
 }
+/// The workspace revision used for verification: the snapshot inventory plus
+/// Git's view of changed files, so an edit to a tracked file the snapshot
+/// leaves out (too large, binary, past the scan limit) still counts.
 async fn inventory_digest(root: &std::path::Path, cancel: &CancellationToken) -> Result<String> {
-    let root = root.to_path_buf();
+    let scan_root = root.to_path_buf();
     let cancel = cancel.clone();
-    tokio::task::spawn_blocking(move || {
-        agent_context::inventory(&root, &cancel).map(|inventory| inventory.digest)
+    let digest = tokio::task::spawn_blocking(move || {
+        agent_context::inventory(&scan_root, &cancel).map(|inventory| inventory.digest)
     })
-    .await?
+    .await??;
+    Ok(workspace_revision(
+        &digest,
+        git_change_stamp(root).await.as_deref(),
+    ))
+}
+
+fn workspace_revision(inventory_digest: &str, git_stamp: Option<&str>) -> String {
+    match git_stamp {
+        Some(stamp) => agent_context::hash(format!("{inventory_digest}\0{stamp}").as_bytes()),
+        None => inventory_digest.to_owned(),
+    }
+}
+
+/// Changed and untracked files Git reports under the workspace, with their
+/// sizes and modification times. None when the workspace isn't in a Git
+/// repository or Git can't report its status.
+async fn git_change_stamp(root: &std::path::Path) -> Option<String> {
+    let top = agent_tools::git(root, &["rev-parse", "--show-toplevel"])
+        .await
+        .ok()?;
+    let top = std::path::PathBuf::from(top.trim_end_matches(['\n', '\r']));
+    let status = agent_tools::git(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+            "--",
+            ".",
+        ],
+    )
+    .await
+    .ok()?;
+    let head = agent_tools::git(root, &["rev-parse", "--verify", "-q", "HEAD"])
+        .await
+        .unwrap_or_default();
+    let mut stamp = format!("{}\0", head.trim());
+    for entry in status.split('\0').filter(|entry| entry.len() > 3) {
+        stamp.push_str(entry);
+        if let Ok(metadata) = tokio::fs::symlink_metadata(top.join(&entry[3..])).await {
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |time| time.as_nanos());
+            stamp.push_str(&format!("\0{}\0{modified}", metadata.len()));
+        }
+        stamp.push('\0');
+    }
+    Some(stamp)
+}
+
+/// Whether the snapshot scan may have missed a changed source file and Git
+/// can't fill the gap, so a shell command must be treated as an edit.
+fn scan_incomplete(manifest: &agent_protocol::ContextSnapshot, git_available: bool) -> bool {
+    !git_available
+        && (manifest.truncated
+            || manifest.excluded.iter().any(|excluded| {
+                matches!(
+                    excluded.reason.as_str(),
+                    "file exceeds 128 KiB"
+                        | "scan byte limit"
+                        | "file grew beyond limit"
+                        | "binary"
+                        | "non-UTF-8 content"
+                        | "unreadable"
+                        | "private key material"
+                )
+            }))
 }
 
 #[derive(Default)]
@@ -563,18 +637,23 @@ async fn loop_run(
             }),
         )
         .await?;
-        let digest = &packet
-            .manifest
-            .selection
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Missing workspace inventory for verification"))?
-            .inventory_digest;
+        let git_stamp = git_change_stamp(&root).await;
+        let digest = &workspace_revision(
+            &packet
+                .manifest
+                .selection
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Missing workspace inventory for verification"))?
+                .inventory_digest,
+            git_stamp.as_deref(),
+        );
         let baseline = initial_digest.get_or_insert_with(|| digest.clone());
         if verification.revision != *digest {
             review.seen.clear();
             review.stalled_turns = 0;
         }
-        verification.required |= shell_ran && digest != baseline;
+        verification.required |= shell_ran
+            && (digest != baseline || scan_incomplete(&packet.manifest, git_stamp.is_some()));
         npm_verification.required =
             check_new_npm_app && agent_tools::npm_start_script(&root).await.is_some();
         verification.ensure_revision(digest);
