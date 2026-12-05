@@ -403,7 +403,12 @@ impl Server {
                 Ok(json!(true))
             }
             "files.list" => {
-                agent_tools::entries(&self.root(p).await?, p["path"].as_str().unwrap_or("")).await
+                agent_tools::entries(
+                    &self.root(p).await?,
+                    p["path"].as_str().unwrap_or(""),
+                    p["offset"].as_u64().unwrap_or(0) as usize,
+                )
+                .await
             }
             "files.read" => Ok(
                 json!({"content":agent_tools::read(&self.root(p).await?,str_arg(p,"path")?).await?}),

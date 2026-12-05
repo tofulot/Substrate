@@ -134,15 +134,27 @@ async fn read_for_model(root: &Path, args: &Value) -> Result<Value> {
         "sha256":format!("{:x}",Sha256::digest(content.as_bytes()))}),
     )
 }
-pub async fn entries(root: &Path, path: &str) -> Result<Value> {
+/// Entries returned per page of a directory listing.
+pub const LIST_PAGE: usize = 1000;
+/// Directory entries examined before a listing stops counting.
+const LIST_SCAN_LIMIT: usize = 200_000;
+/// One page of a directory, folders first and then by case-insensitive name,
+/// so every entry is reachable by paging with `offset`. `next_offset` is set
+/// while entries remain.
+pub async fn entries(root: &Path, path: &str, offset: usize) -> Result<Value> {
     let dir = if path.is_empty() {
         root.to_path_buf()
     } else {
         resolve(root, path)?
     };
     let mut reader = tokio::fs::read_dir(dir).await?;
-    let mut result = vec![];
+    let mut all = vec![];
+    let mut scan_limited = false;
     while let Some(entry) = reader.next_entry().await? {
+        if all.len() >= LIST_SCAN_LIMIT {
+            scan_limited = true;
+            break;
+        }
         let name = entry.file_name().to_string_lossy().to_string();
         if [
             ".git",
@@ -160,18 +172,28 @@ pub async fn entries(root: &Path, path: &str) -> Result<Value> {
         if ft.is_symlink() {
             continue;
         }
-        result.push(json!({"name":name,"path":entry.path().strip_prefix(root)?.to_string_lossy(),"directory":ft.is_dir()}));
-        if result.len() >= 1000 {
-            break;
-        }
+        let relative = entry
+            .path()
+            .strip_prefix(root)?
+            .to_string_lossy()
+            .to_string();
+        all.push((!ft.is_dir(), name.to_lowercase(), name, relative));
     }
-    result.sort_by_key(|v| {
-        (
-            !v["directory"].as_bool().unwrap_or(false),
-            v["name"].as_str().unwrap_or("").to_lowercase(),
-        )
-    });
-    Ok(json!(result))
+    all.sort();
+    let total = all.len();
+    let page: Vec<Value> = all
+        .into_iter()
+        .skip(offset)
+        .take(LIST_PAGE)
+        .map(|(file, _, name, path)| json!({"name":name,"path":path,"directory":!file}))
+        .collect();
+    let next = offset.saturating_add(page.len());
+    Ok(json!({
+        "entries": page,
+        "total": total,
+        "next_offset": (next < total).then_some(next),
+        "scan_limited": scan_limited,
+    }))
 }
 pub async fn preview(root: &Path, args: &Value) -> Result<Preview> {
     let path = string(args, "path")?;
@@ -638,8 +660,8 @@ pub fn definitions() -> Vec<Value> {
         ),
         (
             "list_files",
-            "List a directory. Use an empty path for the workspace root.",
-            json!({"path":{"type":"string"}}),
+            "List a directory, folders first, 1,000 entries per page. Use an empty path for the workspace root. When next_offset is set, call again with that offset for the rest.",
+            json!({"path":{"type":"string"},"offset":{"type":"integer","minimum":0,"maximum":200000,"description":"Entries to skip; use next_offset from the previous page."}}),
         ),
         (
             "search_repository",
@@ -684,7 +706,7 @@ pub fn definitions() -> Vec<Value> {
     ];
     defs.into_iter().map(|(name,description,properties)| {
         let required: Vec<_> = match name {
-            "read_file" => vec!["path"],
+            "read_file" | "list_files" => vec!["path"],
             "search_repository" => vec!["query"],
             "run_check" => vec!["command", "purpose"],
             _ => properties.as_object().unwrap().keys().map(String::as_str).collect(),
@@ -801,7 +823,10 @@ pub async fn execute(
     validate(name, args)?;
     match name {
         "read_file" => read_for_model(root, args).await,
-        "list_files" => entries(root, string(args, "path")?).await,
+        "list_files" => {
+            let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+            entries(root, string(args, "path")?, offset).await
+        }
         "web_search" => web.search(string(args, "query")?, cancel).await,
         "fetch_url" => web.fetch(string(args, "url")?, cancel).await,
         "git_diff" => Ok(json!(workspace_diff(root).await?)),
@@ -1153,6 +1178,33 @@ mod tests {
 
         let diff = changed_file(&root, "image.bin", None).await.unwrap();
         assert_eq!(side(&diff), ("binary".into(), "binary".into()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn directory_listings_page_through_every_entry() {
+        let root = root();
+        std::fs::create_dir_all(root.join("big/zz-folder")).unwrap();
+        for index in 0..LIST_PAGE + 1 {
+            std::fs::write(root.join(format!("big/file-{index:04}.txt")), "").unwrap();
+        }
+        let first = entries(&root, "big", 0).await.unwrap();
+        assert_eq!(first["total"], LIST_PAGE + 2);
+        assert_eq!(first["next_offset"], LIST_PAGE);
+        let page = first["entries"].as_array().unwrap();
+        assert_eq!(page.len(), LIST_PAGE);
+        // Folders sort first, then names in order, whatever the disk order.
+        assert_eq!(page[0]["path"], "big/zz-folder");
+        assert_eq!(page[1]["name"], "file-0000.txt");
+        let second = entries(&root, "big", LIST_PAGE).await.unwrap();
+        assert!(second["next_offset"].is_null());
+        let rest = second["entries"].as_array().unwrap();
+        assert_eq!(rest.len(), 2);
+        assert_eq!(rest[1]["name"], format!("file-{:04}.txt", LIST_PAGE));
+        assert!(validate("list_files", &json!({"path":"big"})).is_ok());
+        assert!(validate("list_files", &json!({"path":"big","offset":LIST_PAGE})).is_ok());
+        let past = entries(&root, "big", 5000).await.unwrap();
+        assert!(past["entries"].as_array().unwrap().is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 
