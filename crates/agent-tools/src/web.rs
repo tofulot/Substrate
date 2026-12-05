@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use ego_tree::iter::Edge;
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use reqwest::{
     Client, Response, StatusCode,
     dns::{Addrs, Name, Resolve, Resolving},
@@ -162,27 +163,93 @@ impl WebTools {
                     || content_type.ends_with("+xml"),
                 "Unsupported page content type"
             );
+            let declared = header_charset(raw_type);
             let (body, body_truncated) = read_body(response).await?;
             let retrieved_at = retrieved_at();
-            let (title, text) = tokio::task::spawn_blocking(move || {
-                let decoded = String::from_utf8_lossy(&body);
-                if matches!(content_type.as_str(), "text/html" | "application/xhtml+xml") {
+            let html = matches!(content_type.as_str(), "text/html" | "application/xhtml+xml");
+            let (title, text, encoding, lossy) = tokio::task::spawn_blocking(move || {
+                let (decoded, encoding, lossy) = decode_text(&body, declared.as_deref(), html);
+                let (title, text) = if html {
                     extract_html(&decoded)
                 } else {
                     (None, decoded.trim().to_owned())
-                }
+                };
+                (title, text, encoding, lossy)
             })
             .await?;
             ensure!(!text.is_empty(), "Page returned no readable text");
-            return Ok(json!({
+            let mut result = json!({
                 "url": url.as_str(),
                 "title": title,
                 "retrieved_at": retrieved_at,
                 "text": excerpt(&text, MAX_TEXT_BYTES),
                 "truncated": body_truncated || text.len() > MAX_TEXT_BYTES,
-            }));
+                "encoding": encoding,
+            });
+            // Tell the model when bytes could not be decoded and were replaced.
+            if lossy && !body_truncated {
+                result["decoding_errors"] = json!(true);
+            }
+            return Ok(result);
         }
     }
+}
+
+/// The `charset` parameter of a Content-Type header, if any.
+fn header_charset(content_type: &str) -> Option<String> {
+    content_type.split(';').skip(1).find_map(|param| {
+        let (name, value) = param.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| value.trim().trim_matches(['"', '\'']).to_owned())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+/// An encoding declared in a `<meta>` tag within the first 1024 bytes, as in
+/// the HTML encoding sniffing prescan (simplified to the two common forms).
+fn meta_charset(head: &[u8]) -> Option<&'static Encoding> {
+    let head = String::from_utf8_lossy(&head[..head.len().min(1024)]).to_ascii_lowercase();
+    let mut rest = head.as_str();
+    while let Some(start) = rest.find("<meta") {
+        let tag = &rest[start..];
+        let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
+        rest = &rest[start + 5..];
+        let Some(index) = tag.find("charset") else {
+            continue;
+        };
+        let value = tag[index + 7..].trim_start();
+        let Some(value) = value.strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start().trim_start_matches(['"', '\'']);
+        let end = value
+            .find(|c: char| c == '"' || c == '\'' || c == ';' || c == '/' || c.is_whitespace())
+            .unwrap_or(value.len());
+        if let Some(encoding) = Encoding::for_label(&value.as_bytes()[..end]) {
+            // A page cannot declare a UTF-16 encoding from inside ASCII-compatible markup.
+            return Some(if encoding == UTF_16LE || encoding == UTF_16BE {
+                UTF_8
+            } else {
+                encoding
+            });
+        }
+    }
+    None
+}
+
+/// Decode a response body using, in order: a byte order mark, a supported
+/// HTTP charset, an HTML `<meta>` declaration, then UTF-8. Returns the text,
+/// the encoding used and whether any bytes had to be replaced.
+fn decode_text(body: &[u8], declared: Option<&str>, html: bool) -> (String, &'static str, bool) {
+    let encoding = Encoding::for_bom(body)
+        .map(|(encoding, _)| encoding)
+        .or_else(|| declared.and_then(|label| Encoding::for_label(label.as_bytes())))
+        .or_else(|| html.then(|| meta_charset(body)).flatten())
+        .unwrap_or(UTF_8);
+    // decode() also strips a byte order mark.
+    let (text, used, lossy) = encoding.decode(body);
+    (text.into_owned(), used.name(), lossy)
 }
 
 async fn within_deadline<T>(
@@ -449,6 +516,18 @@ mod tests {
     const FIXTURE: &str = "http://fixture.example.com";
 
     async fn server(responses: Vec<(&'static str, String)>) -> (WebTools, JoinHandle<Vec<String>>) {
+        server_bytes(
+            responses
+                .into_iter()
+                .map(|(headers, body)| (headers, body.into_bytes()))
+                .collect(),
+        )
+        .await
+    }
+
+    async fn server_bytes(
+        responses: Vec<(&'static str, Vec<u8>)>,
+    ) -> (WebTools, JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = Client::builder()
             .no_proxy()
@@ -471,10 +550,11 @@ mod tests {
                 }
                 requests.push(request);
                 let response = format!(
-                    "HTTP/1.1 {headers}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    "HTTP/1.1 {headers}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
                     body.len()
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
             }
             requests
         });
@@ -591,6 +671,63 @@ mod tests {
                 .iter()
                 .all(|request| !request.contains("fixture-key"))
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_decodes_declared_non_utf8_encodings() {
+        // "Café – Ünïcode" in windows-1252, declared in the HTTP header.
+        let latin = b"Caf\xe9 \x96 \xdcn\xefcode".to_vec();
+        // Shift_JIS declared only by an HTML meta tag.
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode("日本語のページ");
+        let mut meta =
+            b"<html><head><meta charset=\"Shift_JIS\"><title>T</title></head><body><p>".to_vec();
+        meta.extend_from_slice(&sjis);
+        meta.extend_from_slice(b"</p></body></html>");
+        let (web, _) = server_bytes(vec![
+            (
+                "200 OK\r\nContent-Type: text/plain; charset=\"windows-1252\"",
+                latin,
+            ),
+            ("200 OK\r\nContent-Type: text/html", meta),
+            (
+                "200 OK\r\nContent-Type: text/plain",
+                b"bad \xff byte".to_vec(),
+            ),
+        ])
+        .await;
+        let result = web.fetch(FIXTURE, &CancellationToken::new()).await.unwrap();
+        assert_eq!(result["text"], "Café – Ünïcode");
+        assert_eq!(result["encoding"], "windows-1252");
+        assert!(result.get("decoding_errors").is_none());
+        let result = web.fetch(FIXTURE, &CancellationToken::new()).await.unwrap();
+        assert_eq!(result["text"], "日本語のページ");
+        assert_eq!(result["encoding"], "Shift_JIS");
+        let result = web.fetch(FIXTURE, &CancellationToken::new()).await.unwrap();
+        assert_eq!(result["text"], "bad \u{FFFD} byte");
+        assert_eq!(result["encoding"], "UTF-8");
+        assert_eq!(result["decoding_errors"], true);
+    }
+
+    #[test]
+    fn charset_detection_order() {
+        assert_eq!(
+            header_charset("text/html; Charset='ISO-8859-1'").as_deref(),
+            Some("ISO-8859-1")
+        );
+        assert_eq!(header_charset("text/html"), None);
+        // A byte order mark wins over the declared charset.
+        let (text, encoding, _) =
+            decode_text(b"\xef\xbb\xbfcaf\xc3\xa9", Some("windows-1252"), false);
+        assert_eq!((text.as_str(), encoding), ("café", "UTF-8"));
+        // An unknown label falls back to UTF-8.
+        let (text, encoding, _) = decode_text("é".as_bytes(), Some("x-unknown"), false);
+        assert_eq!((text.as_str(), encoding), ("é", "UTF-8"));
+        // http-equiv form, and meta is ignored for non-HTML.
+        let page = b"<meta http-equiv=Content-Type content='text/html; charset=iso-8859-2'>\xb1";
+        assert_eq!(decode_text(page, None, true).1, "ISO-8859-2");
+        assert_eq!(decode_text(page, None, false).1, "UTF-8");
+        // A meta declaration of UTF-16 means UTF-8.
+        assert_eq!(decode_text(b"<meta charset=utf-16>", None, true).1, "UTF-8");
     }
 
     #[tokio::test]

@@ -360,10 +360,33 @@ pub async fn git(root: &Path, args: &[&str]) -> Result<String> {
     );
     Ok(String::from_utf8_lossy(&result.stdout).into())
 }
+/// Arguments for a diff of the workspace folder against HEAD, with paths
+/// relative to the workspace even when it is a subdirectory of the repository.
+pub const WORKSPACE_DIFF: &[&str] = &[
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--relative",
+    "HEAD",
+    "--",
+    ".",
+];
+/// Changes inside the workspace folder, with workspace-relative paths. When
+/// the workspace is a subdirectory of a repository, sibling changes are left
+/// out and Git's repository-relative paths are rewritten.
 pub async fn changes(root: &Path) -> Result<Value> {
+    let prefix = git(root, &["rev-parse", "--show-prefix"]).await?;
+    let prefix = prefix.trim_end_matches(['\r', '\n']);
     let output = git(
         root,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ],
     )
     .await?;
     let mut parts = output.split('\0');
@@ -373,12 +396,48 @@ pub async fn changes(root: &Path) -> Result<Value> {
             continue;
         }
         let status = &entry[..2];
-        changes.push(json!({"status":status.trim(),"path":&entry[3..]}));
-        if status.contains('R') || status.contains('C') {
-            parts.next();
+        // With -z, a rename or copy is followed by its source path.
+        let original = (status.contains('R') || status.contains('C'))
+            .then(|| parts.next())
+            .flatten();
+        let Some(path) = entry[3..].strip_prefix(prefix) else {
+            continue;
+        };
+        let mut change = json!({"status":status.trim(),"path":path});
+        // A source outside the workspace cannot be shown; the file reads as new.
+        if let Some(original) = original.and_then(|original| original.strip_prefix(prefix)) {
+            change["original_path"] = json!(original);
         }
+        changes.push(change);
     }
     Ok(json!(changes))
+}
+/// HEAD and working-tree text for the Changes diff. A renamed or copied file
+/// compares its source path in HEAD against the new working file.
+pub async fn changed_file(root: &Path, path: &str, original: Option<&str>) -> Result<Value> {
+    resolve(root, path)?;
+    let head_path = match original {
+        Some(original) => {
+            resolve(root, original)?;
+            original
+        }
+        None => path,
+    };
+    let before = git(
+        root,
+        &[
+            "show",
+            "--no-ext-diff",
+            "--no-textconv",
+            // "./" makes Git resolve the path from the workspace folder,
+            // which may be a subdirectory of the repository.
+            &format!("HEAD:./{head_path}"),
+        ],
+    )
+    .await
+    .unwrap_or_default();
+    let after = read(root, path).await.unwrap_or_default();
+    Ok(json!({"path":path,"original_path":original,"before":before,"after":after}))
 }
 pub fn definitions() -> Vec<Value> {
     let defs = [
@@ -519,13 +578,7 @@ pub async fn execute(
         "list_files" => entries(root, string(args, "path")?).await,
         "web_search" => web.search(string(args, "query")?, cancel).await,
         "fetch_url" => web.fetch(string(args, "url")?, cancel).await,
-        "git_diff" => Ok(json!(
-            git(
-                root,
-                &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"]
-            )
-            .await?
-        )),
+        "git_diff" => Ok(json!(git(root, WORKSPACE_DIFF).await?)),
         "execute_command" | "run_check" => {
             command(root, string(args, "command")?, cancel, output).await
         }
@@ -598,6 +651,131 @@ pub async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn git_sync(root: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[tokio::test]
+    async fn git_views_stay_inside_a_subdirectory_workspace() {
+        let repo = root();
+        git_sync(&repo, &["init", "-q"]);
+        std::fs::create_dir_all(repo.join("sub dir/nested")).unwrap();
+        std::fs::write(repo.join("sibling.txt"), "sibling\n").unwrap();
+        std::fs::write(repo.join("sub dir/file.txt"), "before\n").unwrap();
+        std::fs::write(repo.join("sub dir/nested/moved.txt"), "moved\n").unwrap();
+        std::fs::write(repo.join("outside.txt"), "outside\n").unwrap();
+        git_sync(&repo, &["add", "."]);
+        git_sync(&repo, &["commit", "-q", "-m", "init"]);
+        std::fs::write(repo.join("sibling.txt"), "changed sibling\n").unwrap();
+        std::fs::write(repo.join("sub dir/file.txt"), "after\n").unwrap();
+        std::fs::write(repo.join("sub dir/new.txt"), "new\n").unwrap();
+        git_sync(
+            &repo,
+            &["mv", "sub dir/nested/moved.txt", "sub dir/renamed.txt"],
+        );
+        git_sync(&repo, &["mv", "outside.txt", "sub dir/arrived.txt"]);
+
+        let workspace = repo.join("sub dir");
+        let scoped = changes(&workspace).await.unwrap();
+        let mut paths: Vec<_> = scoped
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["path"].as_str().unwrap(), c["original_path"].as_str()))
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                ("arrived.txt", None),
+                ("file.txt", None),
+                ("new.txt", None),
+                ("renamed.txt", Some("nested/moved.txt")),
+            ]
+        );
+
+        let diff = changed_file(&workspace, "file.txt", None).await.unwrap();
+        assert_eq!(diff["before"], "before\n");
+        assert_eq!(diff["after"], "after\n");
+        let diff = changed_file(&workspace, "renamed.txt", Some("nested/moved.txt"))
+            .await
+            .unwrap();
+        assert_eq!(diff["before"], "moved\n");
+
+        let patch = git(&workspace, WORKSPACE_DIFF).await.unwrap();
+        assert!(patch.contains("a/file.txt"), "{patch}");
+        assert!(!patch.contains("sibling"), "{patch}");
+        assert!(!patch.contains("sub dir/"), "{patch}");
+
+        // At the repository root nothing is filtered or rewritten.
+        let all = changes(&repo).await.unwrap();
+        assert!(
+            all.as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["path"] == "sibling.txt")
+        );
+        assert!(
+            all.as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["path"] == "sub dir/file.txt")
+        );
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn renamed_changes_diff_against_the_original_head_path() {
+        let root = root();
+        git_sync(&root, &["init", "-q"]);
+        std::fs::create_dir_all(root.join("old dir")).unwrap();
+        std::fs::write(root.join("old dir/a file.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(root.join("pure.txt"), "same\n").unwrap();
+        git_sync(&root, &["add", "."]);
+        git_sync(&root, &["commit", "-q", "-m", "init"]);
+        git_sync(&root, &["mv", "old dir/a file.txt", "new name.txt"]);
+        git_sync(&root, &["mv", "pure.txt", "moved.txt"]);
+        std::fs::write(root.join("new name.txt"), "one\ntwo\nthree\n").unwrap();
+
+        let changes = changes(&root).await.unwrap();
+        let changes = changes.as_array().unwrap();
+        let edited = changes
+            .iter()
+            .find(|c| c["path"] == "new name.txt")
+            .unwrap();
+        assert_eq!(edited["status"], "RM");
+        assert_eq!(edited["original_path"], "old dir/a file.txt");
+        let pure = changes.iter().find(|c| c["path"] == "moved.txt").unwrap();
+        assert_eq!(pure["status"], "R");
+        assert_eq!(pure["original_path"], "pure.txt");
+        assert_eq!(changes.len(), 2);
+
+        let diff = changed_file(&root, "new name.txt", Some("old dir/a file.txt"))
+            .await
+            .unwrap();
+        assert_eq!(diff["before"], "one\ntwo\n");
+        assert_eq!(diff["after"], "one\ntwo\nthree\n");
+        let diff = changed_file(&root, "moved.txt", Some("pure.txt"))
+            .await
+            .unwrap();
+        assert_eq!(diff["before"], diff["after"]);
+        // Without the source path the new name has no HEAD content.
+        let diff = changed_file(&root, "moved.txt", None).await.unwrap();
+        assert_eq!(diff["before"], "");
+        assert!(
+            changed_file(&root, "moved.txt", Some("../escape"))
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn root() -> PathBuf {
         let p = std::env::temp_dir().join(format!("substrate-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&p).unwrap();

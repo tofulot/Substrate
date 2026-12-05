@@ -69,17 +69,22 @@ export default function Settings() {
     setError("");
     setStatus("");
     try {
-      if (key.trim()) {
-        await api.setApiKey(key.trim());
-        setKey("");
-        useStore.setState({ config: await api.rpc<Config>("config.get") });
-      }
-      const models = await api.rpc<{ id: string }[]>("models.list");
+      // Test a newly typed key without replacing the saved one. It stays in
+      // the field so Save can store it once it is known to work.
+      const candidate = key.trim();
+      const models = await api.rpc<{ id: string }[]>(
+        "models.list",
+        candidate ? { key: candidate } : {},
+      );
       if (!models.some((m) => m.id === model))
         throw new Error(
           `${model} is not available to this key. SubQ Savant needs early-access permission.`,
         );
-      setStatus(`Connected · ${model} is available`);
+      setStatus(
+        candidate
+          ? `Connected · ${model} is available. Save settings to use this key.`
+          : `Connected · ${model} is available`,
+      );
     } catch (e) {
       setError((e as Error).message);
     } finally {
