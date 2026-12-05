@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{SecondsFormat, Utc};
 use ego_tree::iter::Edge;
 use reqwest::{
     Client, Response, StatusCode,
@@ -215,7 +214,38 @@ async fn read_body(mut response: Response) -> Result<(Vec<u8>, bool)> {
 }
 
 fn retrieved_at() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    rfc3339_utc(seconds)
+}
+
+/// Format Unix seconds as an RFC 3339 UTC timestamp, such as
+/// `2026-03-01T09:30:00Z`, using the proleptic Gregorian calendar.
+fn rfc3339_utc(unix_seconds: u64) -> String {
+    let days = unix_seconds / 86_400;
+    let time = unix_seconds % 86_400;
+    // Howard Hinnant's civil_from_days, for days since 1970-01-01.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let day_of_era = z % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        time / 3_600,
+        time % 3_600 / 60,
+        time % 60
+    )
 }
 
 fn excerpt(text: &str, bytes: usize) -> &str {
@@ -457,6 +487,48 @@ mod tests {
         )
     }
 
+    fn assert_utc_timestamp(value: &str) {
+        let bytes = value.as_bytes();
+        assert_eq!(bytes.len(), 20, "{value}");
+        for (index, byte) in bytes.iter().enumerate() {
+            match index {
+                4 | 7 => assert_eq!(*byte, b'-', "{value}"),
+                10 => assert_eq!(*byte, b'T', "{value}"),
+                13 | 16 => assert_eq!(*byte, b':', "{value}"),
+                19 => assert_eq!(*byte, b'Z', "{value}"),
+                _ => assert!(byte.is_ascii_digit(), "{value}"),
+            }
+        }
+        assert!(value >= "2026-01-01T00:00:00Z", "{value}");
+    }
+
+    #[test]
+    fn formats_rfc3339_utc_timestamps() {
+        for (seconds, expected) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (59, "1970-01-01T00:00:59Z"),
+            (86_399, "1970-01-01T23:59:59Z"),
+            (68_169_600, "1972-02-29T00:00:00Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (978_307_199, "2000-12-31T23:59:59Z"),
+            (1_709_251_199, "2024-02-29T23:59:59Z"),
+            (1_772_357_400, "2026-03-01T09:30:00Z"),
+            (4_107_542_400, "2100-03-01T00:00:00Z"),
+            (253_402_300_799, "9999-12-31T23:59:59Z"),
+        ] {
+            assert_eq!(rfc3339_utc(seconds), expected);
+        }
+        // Each day boundary advances exactly one calendar day.
+        let mut previous = rfc3339_utc(0);
+        for day in 1..200_000u64 {
+            let next = rfc3339_utc(day * 86_400);
+            assert!(next > previous, "{previous} -> {next}");
+            assert!(next.ends_with("T00:00:00Z"));
+            previous = next;
+        }
+        assert_utc_timestamp(&retrieved_at());
+    }
+
     #[tokio::test]
     async fn search_returns_ranked_citation_metadata() {
         let (web, requests) = server(vec![(
@@ -481,9 +553,7 @@ mod tests {
             result["results"][1]["url"],
             "https://doc.rust-lang.org/book/"
         );
-        assert!(
-            chrono::DateTime::parse_from_rfc3339(result["retrieved_at"].as_str().unwrap()).is_ok()
-        );
+        assert_utc_timestamp(result["retrieved_at"].as_str().unwrap());
         let requests = requests.await.unwrap();
         assert!(requests[0].starts_with("GET /?q=Rust+%26+docs&count=8&"));
         assert!(
@@ -513,9 +583,7 @@ mod tests {
         assert!(text.starts_with("Version 2\nLive text.\n"));
         assert!(!text.contains("menu") && !text.contains("injected") && !text.contains("hidden"));
         assert!(text.len() <= MAX_TEXT_BYTES);
-        assert!(
-            chrono::DateTime::parse_from_rfc3339(result["retrieved_at"].as_str().unwrap()).is_ok()
-        );
+        assert_utc_timestamp(result["retrieved_at"].as_str().unwrap());
         let requests = requests.await.unwrap();
         assert!(requests[1].starts_with("GET /notes "));
         assert!(
