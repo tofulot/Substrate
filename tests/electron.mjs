@@ -102,6 +102,10 @@ try {
   await expect(setupPage.getByLabel('Model turns per task')).toHaveValue('64')
   await setupPage.getByLabel('Model turns per task').fill('96')
   await setupPage.getByRole('button', { name: 'Save settings' }).click()
+  // The confirmation must survive the config refresh that follows a save.
+  await expect(setupPage.locator('.settings-modal').getByRole('status')).toHaveText('Settings saved')
+  await setupPage.waitForTimeout(300)
+  await expect(setupPage.locator('.settings-modal').getByRole('status')).toHaveText('Settings saved')
   await expect.poll(() => setupPage.evaluate(() => window.substrate.rpc('config.get'))).toMatchObject({
     has_key: true,
     has_search_key: true,

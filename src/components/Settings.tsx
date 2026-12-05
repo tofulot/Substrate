@@ -24,13 +24,19 @@ export default function Settings() {
       setModel(config?.model || "subq-savant-1.4");
       setBudget(config?.context_budget_bytes || 512 * 1024);
       setTurnLimit(String(config?.max_steps ?? DEFAULT_MODEL_TURNS));
-      setStatus("");
-      setError("");
     } else {
       setKey("");
       setSearchKey("");
     }
   }, [open, config?.model, config?.context_budget_bytes, config?.max_steps]);
+  // Messages belong to one visit to the dialog. Clearing them only when it
+  // opens keeps a save confirmation visible after the saved config reloads.
+  useEffect(() => {
+    if (open) {
+      setStatus("");
+      setError("");
+    }
+  }, [open]);
   async function save() {
     const turns = Number(turnLimit);
     if (!Number.isInteger(turns) || turns < 1 || turns > MAX_MODEL_TURNS) {
@@ -259,12 +265,15 @@ export default function Settings() {
               {error}
             </p>
           )}
-          {status && (
-            <p className="form-success">
-              <Check size={14} />
-              {status}
-            </p>
-          )}
+          {/* Always mounted so screen readers announce each new status. */}
+          <div role="status" aria-live="polite">
+            {status && (
+              <p className="form-success">
+                <Check size={14} />
+                {status}
+              </p>
+            )}
+          </div>
           <div className="modal-actions">
             <Button
               variant="outline"
