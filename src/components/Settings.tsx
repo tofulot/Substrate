@@ -24,13 +24,19 @@ export default function Settings() {
       setModel(config?.model || "subq-savant-1.4");
       setBudget(config?.context_budget_bytes || 512 * 1024);
       setTurnLimit(String(config?.max_steps ?? DEFAULT_MODEL_TURNS));
-      setStatus("");
-      setError("");
     } else {
       setKey("");
       setSearchKey("");
     }
   }, [open, config?.model, config?.context_budget_bytes, config?.max_steps]);
+  // Messages belong to one visit to the dialog. Clearing them only when it
+  // opens keeps a save confirmation visible after the saved config reloads.
+  useEffect(() => {
+    if (open) {
+      setStatus("");
+      setError("");
+    }
+  }, [open]);
   async function save() {
     const turns = Number(turnLimit);
     if (!Number.isInteger(turns) || turns < 1 || turns > MAX_MODEL_TURNS) {
@@ -69,17 +75,22 @@ export default function Settings() {
     setError("");
     setStatus("");
     try {
-      if (key.trim()) {
-        await api.setApiKey(key.trim());
-        setKey("");
-        useStore.setState({ config: await api.rpc<Config>("config.get") });
-      }
-      const models = await api.rpc<{ id: string }[]>("models.list");
+      // Test a newly typed key without replacing the saved one. It stays in
+      // the field so Save can store it once it is known to work.
+      const candidate = key.trim();
+      const models = await api.rpc<{ id: string }[]>(
+        "models.list",
+        candidate ? { key: candidate } : {},
+      );
       if (!models.some((m) => m.id === model))
         throw new Error(
           `${model} is not available to this key. SubQ Savant needs early-access permission.`,
         );
-      setStatus(`Connected · ${model} is available`);
+      setStatus(
+        candidate
+          ? `Connected · ${model} is available. Save settings to use this key.`
+          : `Connected · ${model} is available`,
+      );
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -232,6 +243,16 @@ export default function Settings() {
             without a search key.
           </p>
           <div className="permission-note">
+            <strong>Where your data goes</strong>
+            <p>
+              Conversations, source snapshots and usage are saved in a local
+              database on this Mac. To work on a task, Substrate sends the task,
+              recent conversation, tool results and selected source to
+              Subquadratic, and asks it not to store the request. With a search
+              key, Brave receives your web search queries.
+            </p>
+          </div>
+          <div className="permission-note">
             <strong>You're in control</strong>
             <p>
               Use the composer to choose whether edits ask for approval. Shell
@@ -244,12 +265,15 @@ export default function Settings() {
               {error}
             </p>
           )}
-          {status && (
-            <p className="form-success">
-              <Check size={14} />
-              {status}
-            </p>
-          )}
+          {/* Always mounted so screen readers announce each new status. */}
+          <div role="status" aria-live="polite">
+            {status && (
+              <p className="form-success">
+                <Check size={14} />
+                {status}
+              </p>
+            )}
+          </div>
           <div className="modal-actions">
             <Button
               variant="outline"

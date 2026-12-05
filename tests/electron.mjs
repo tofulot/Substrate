@@ -102,6 +102,10 @@ try {
   await expect(setupPage.getByLabel('Model turns per task')).toHaveValue('64')
   await setupPage.getByLabel('Model turns per task').fill('96')
   await setupPage.getByRole('button', { name: 'Save settings' }).click()
+  // The confirmation must survive the config refresh that follows a save.
+  await expect(setupPage.locator('.settings-modal').getByRole('status')).toHaveText('Settings saved')
+  await setupPage.waitForTimeout(300)
+  await expect(setupPage.locator('.settings-modal').getByRole('status')).toHaveText('Settings saved')
   await expect.poll(() => setupPage.evaluate(() => window.substrate.rpc('config.get'))).toMatchObject({
     has_key: true,
     has_search_key: true,
@@ -112,6 +116,13 @@ try {
   expect(encryptedKey.includes(fixtureKey)).toBe(false)
   const encryptedSearchKey = await readFile(join(profile, 'brave-search-key.enc'))
   expect(encryptedSearchKey.includes(searchKey)).toBe(false)
+  // Testing a rejected replacement must leave the saved key in place.
+  await setupPage.getByLabel(/^API key/).fill('rejected-replacement-key')
+  await setupPage.getByRole('button', { name: 'Test connection' }).click()
+  await expect(setupPage.getByText(/HTTP 401/)).toBeVisible()
+  await expect(setupPage.getByLabel(/^API key/)).toHaveValue('rejected-replacement-key')
+  expect((await readFile(join(profile, 'subq-key.enc'))).equals(encryptedKey)).toBe(true)
+  await setupPage.getByLabel(/^API key/).fill('')
   const legacySession = await setupPage.evaluate(project => window.substrate.rpc('session.create', { project }), repo)
   await app.close()
 
@@ -158,6 +169,17 @@ try {
   await expect(page.locator('.monaco-editor')).toBeVisible()
   await page.getByRole('button', { name: 'Toggle terminal' }).click()
   await expect(page.locator('.xterm-screen')).toBeVisible()
+  // Oversized drafts are kept in the composer instead of being sent and lost.
+  const composer = page.getByRole('textbox', { name: 'Message Substrate' })
+  for (const oversized of ['a'.repeat(64001), 'é'.repeat(32001)]) {
+    await composer.fill(oversized)
+    await expect(page.getByRole('button', { name: 'Send message' })).toBeDisabled()
+    await expect(page.getByText(/64.?00[12] \/ 64.?000 bytes/)).toBeVisible()
+    await composer.press('Enter')
+    await expect(page.locator('.error-banner')).toContainText(/Shorten it to 64.?000 bytes or fewer/)
+    await expect(composer).toHaveValue(oversized)
+    await page.getByRole('button', { name: 'Dismiss error' }).click()
+  }
   await page.getByRole('textbox', { name: 'Message Substrate' }).fill('Update hello and verify it')
   await page.getByRole('button', { name: 'Send message' }).click()
   await page.getByRole('button', { name: 'Review', exact: true }).click()
@@ -185,13 +207,18 @@ try {
   await expect.poll(() => app.evaluate(() => globalThis.openedCitation)).toBe('https://example.com/')
   await expect(page.evaluate(() => window.substrate.openLink('file:///etc/passwd'))).rejects.toThrow(/Only HTTP and HTTPS/)
   await expect(page.locator('.code-container .monaco-editor')).toContainText('substrate')
-  await page.getByRole('button', { name: 'Back to files' }).click()
+  // Selecting a tab leaves an open file preview and shows that tab.
   await page.getByRole('button', { name: 'Changes', exact: false }).click()
+  await expect(page.locator('.code-container')).toHaveCount(0)
   await page.getByRole('button', { name: 'hello.ts M' }).click()
   await expect(page.locator('.code-container .monaco-diff-editor')).toBeVisible()
   await expect(page.locator('.code-container .line-delete').first()).toBeVisible()
   await expect(page.locator('.code-container .monaco-diff-editor')).toContainText('world')
   await page.screenshot({ animations: 'disabled', path: join(root, 'test-results/workspace.png') })
+  // The same holds from a diff preview.
+  await page.getByRole('button', { name: 'Files', exact: true }).click()
+  await expect(page.locator('.code-container')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'hello.ts', exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Insights', exact: true }).click()
   await expect(page.getByText('Snapshot v3', { exact: true })).toBeVisible()
   await expect(page.getByText('5 model call(s).', { exact: false })).toBeVisible()

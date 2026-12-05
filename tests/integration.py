@@ -31,6 +31,14 @@ class Model(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        if self.path != '/v1/models':
+            self.send_response(404); self.end_headers(); return
+        if self.headers.get('Authorization') != 'Bearer fixture-key':
+            self.send_response(401); self.end_headers(); return
+        self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers()
+        self.wfile.write(json.dumps({'data': [{'id': 'subq-savant-1.4'}]}).encode())
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         assert self.headers['Authorization'] == 'Bearer fixture-key'
@@ -387,6 +395,14 @@ def main():
         (repo / 'ignored.txt').write_text('ignored-source-data')
         client = Client(directory, url)
         assert client.rpc('config.get')['max_steps'] == 64
+        # Testing a candidate key uses it once and leaves the saved key in place.
+        try:
+            client.rpc('models.list', key='rejected-replacement-key')
+            raise AssertionError('rejected key was accepted')
+        except RuntimeError as error:
+            assert 'HTTP 401' in str(error), error
+        assert [m['id'] for m in client.rpc('models.list')] == ['subq-savant-1.4']
+        assert client.rpc('models.list', key='fixture-key')[0]['id'] == 'subq-savant-1.4'
         project = client.rpc('project.open', path=str(repo))
         session = client.rpc('session.create', project=project['path'])['id']
         baseline = client.rpc('context.get', session_id=session)['snapshot']
@@ -405,6 +421,12 @@ def main():
         assert approval['name'] == 'apply_patch'
         assert (repo / 'hello.txt').read_text() == 'hello'
         assert approval['preview']['after'] == 'hello substrate'
+        # A second harness on the same database must not run crash recovery
+        # against this live job; it refuses to start instead.
+        second = Client(directory, url)
+        assert second.process.wait(timeout=15) != 0
+        assert 'already using' in second.process.stderr.read()
+        assert client.rpc('session.resume', session_id=session)['running'] is True
         client.rpc('tool.approve', session_id=session, tool_id=approval['id'])
         approval = client.wait('tool.approval.required')['tool']
         assert approval['name'] == 'run_check'
@@ -415,6 +437,16 @@ def main():
         saved = client.rpc('session.resume', session_id=session)
         assert saved['messages'][-1]['content'] == 'Done. 世界'
         assert len([m for m in saved['messages'] if m['role'] == 'tool']) == 4
+        # Reopening keeps completed diffs out of the reply; they load on demand.
+        patch = next(m['tool'] for m in saved['messages'] if m.get('tool', {}).get('name') == 'apply_patch')
+        assert 'preview' not in patch and patch['has_preview'] and patch['details_omitted']
+        full = client.rpc('session.tool', session_id=session, tool_id=patch['id'])
+        assert full['preview']['after'] == 'hello substrate'
+        try:
+            client.rpc('session.tool', session_id=session, tool_id='missing')
+            raise AssertionError('unknown tool id was accepted')
+        except RuntimeError as error:
+            assert 'not found' in str(error)
         usage = client.rpc('usage.get', session_id=session)
         generation = [c for c in usage['calls'] if c['kind'] == 'generation']
         selection = [c for c in usage['calls'] if c['kind'] == 'context_selection']
@@ -454,7 +486,8 @@ def main():
         assert not (repo / 'command-ran.txt').exists()
         automatic_messages = client.rpc('session.resume', session_id=automatic)['messages']
         patch = next(m['tool'] for m in automatic_messages if m.get('tool', {}).get('name') == 'apply_patch')
-        assert patch['status'] == 'completed' and patch['preview']['after'] == 'auto applied'
+        assert patch['status'] == 'completed' and patch['has_preview']
+        assert client.rpc('session.tool', session_id=automatic, tool_id=patch['id'])['preview']['after'] == 'auto applied'
         assert not any(m['role'] == 'assistant' for m in automatic_messages)
         # A failing check forces a fix and a later shell edit makes passing evidence stale.
         behavior = client.rpc('session.create', project=str(repo))['id']

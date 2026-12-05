@@ -1,0 +1,9 @@
+# cargo-audit configuration, read by scripts/audit-rust.sh.
+#
+# Add an advisory here only when it cannot be fixed yet and has been
+# reviewed. Give each entry a comment with the reason, who reviewed it, and
+# the issue that tracks removing it, for example:
+#
+#   "RUSTSEC-0000-0000", # Not reachable: we never call foo(). Reviewed by @name, tracked in #123.
+[advisories]
+ignore = []

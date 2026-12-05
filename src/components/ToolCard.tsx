@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { api, useStore } from "../lib/store";
 import {
   ArrowRight,
   Check,
@@ -34,6 +35,20 @@ export default function ToolCard({
   onPreview: (preview: Preview) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [full, setFull] = useState<ToolActivity | null>(null);
+  const sessionId = useStore((s) => s.session?.id);
+  // Reopened conversations carry compact tool cards; load the rest on demand.
+  async function details(): Promise<ToolActivity> {
+    if (!tool.details_omitted || !sessionId) return tool;
+    if (full) return full;
+    const loaded = await api.rpc<ToolActivity>("session.tool", {
+      session_id: sessionId,
+      tool_id: tool.id,
+    });
+    setFull(loaded);
+    return loaded;
+  }
+  const shown = full ?? tool;
   const icon =
     tool.status === "approval" ? (
       <ShieldCheck size={15} />
@@ -48,7 +63,11 @@ export default function ToolCard({
     <div className={`tool-card tool-${tool.status}`}>
       <button
         className="tool-summary"
-        onClick={() => setExpanded(!expanded)}
+        onClick={() => {
+          if (!expanded)
+            void details().catch((e) => useStore.getState().setError(e));
+          setExpanded(!expanded);
+        }}
         aria-expanded={expanded}
       >
         <span className="tool-icon">{icon}</span>
@@ -66,7 +85,7 @@ export default function ToolCard({
       </button>
       {expanded && (
         <pre className="tool-detail">
-          {tool.output || JSON.stringify(tool.arguments, null, 2)}
+          {shown.output || JSON.stringify(shown.arguments, null, 2)}
         </pre>
       )}
       {tool.status === "approval" && (
@@ -81,10 +100,14 @@ export default function ToolCard({
           </Button>
         </div>
       )}
-      {tool.preview && tool.status !== "approval" && (
+      {(tool.preview || tool.has_preview) && tool.status !== "approval" && (
         <button
           className="tool-diff-link"
-          onClick={() => onPreview(tool.preview!)}
+          onClick={() =>
+            void details()
+              .then((loaded) => loaded.preview && onPreview(loaded.preview))
+              .catch((e) => useStore.getState().setError(e))
+          }
         >
           <GitCompareArrows size={13} /> View diff <ArrowRight size={12} />
         </button>

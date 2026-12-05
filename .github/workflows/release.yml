@@ -22,7 +22,7 @@ jobs:
   validate:
     name: Validate release version
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -37,6 +37,8 @@ jobs:
           package-manager-cache: false
       - name: Test release validation
         run: node --test tests/release.test.mjs
+      - name: Audit locked Rust dependencies
+        run: bash scripts/audit-rust.sh
       - name: Check tag against npm and Cargo versions
         id: version
         env:

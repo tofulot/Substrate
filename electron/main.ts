@@ -47,6 +47,7 @@ const allowed = new Set([
   "session.create",
   "session.list",
   "session.resume",
+  "session.tool",
   "agent.start",
   "agent.set_approval_mode",
   "agent.interrupt",
@@ -212,11 +213,6 @@ async function startAgent() {
   agent.stdout.setEncoding("utf8");
   agent.stdout.on("data", (chunk: string) => {
     buffer += chunk;
-    if (buffer.length > 8 * 1024 * 1024) {
-      offline("Invalid frame from agent");
-      agent?.kill();
-      return;
-    }
     let newline: number;
     while ((newline = buffer.indexOf("\n")) >= 0) {
       const line = buffer.slice(0, newline);
@@ -236,6 +232,12 @@ async function startAgent() {
       } catch {
         offline("Invalid JSON from agent");
       }
+    }
+    // Only an unfinished line counts toward the frame limit, so a burst of
+    // complete messages in one chunk is not mistaken for one huge frame.
+    if (buffer.length > 8 * 1024 * 1024) {
+      offline("Invalid frame from agent");
+      agent?.kill();
     }
   });
   agent.stderr.on("data", (chunk: Buffer) =>

@@ -150,40 +150,7 @@ fn relevant_excerpt(content: &str, query: &BTreeSet<String>, limit: usize) -> Op
     })
 }
 fn sensitive(path: &Path) -> bool {
-    path.components().any(|c| {
-        let name = c.as_os_str().to_string_lossy().to_lowercase();
-        name.starts_with(".env")
-            || name.starts_with("secrets.")
-            || name.starts_with("credentials.")
-            || [
-                ".ssh",
-                ".aws",
-                ".azure",
-                ".npmrc",
-                ".pypirc",
-                ".netrc",
-                "id_rsa",
-                "id_ed25519",
-                "auth.json",
-            ]
-            .contains(&name.as_str())
-            || [
-                ".pem",
-                ".key",
-                ".p12",
-                ".pfx",
-                ".keystore",
-                ".db",
-                ".sqlite",
-                ".sqlite3",
-                ".db-wal",
-                ".db-shm",
-                ".sqlite-wal",
-                ".sqlite-shm",
-            ]
-            .iter()
-            .any(|ext| name.ends_with(ext))
-    })
+    agent_protocol::policy::sensitive_path(path)
 }
 fn exclude(excluded: &mut Vec<ExcludedPath>, path: String, reason: &str) {
     if excluded.len() < MAX_EXCLUSIONS {
@@ -318,11 +285,7 @@ pub fn inventory(root: &Path, cancel: &CancellationToken) -> Result<Inventory> {
                 continue;
             }
         };
-        if content.lines().any(|line| {
-            let line = line.trim();
-            line.starts_with("-----BEGIN ")
-                && (line.ends_with("PRIVATE KEY-----") || line.ends_with("PRIVATE KEY BLOCK-----"))
-        }) {
+        if agent_protocol::policy::contains_private_key(&content) {
             exclude(&mut excluded, path, "private key material");
             continue;
         }

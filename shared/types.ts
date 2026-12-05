@@ -12,6 +12,10 @@ export interface ToolActivity {
   status: "running" | "approval" | "completed" | "failed" | "rejected";
   output?: string;
   preview?: { path: string; before: string; after: string };
+  /** Set when a reopened conversation left out output, diff or arguments. */
+  details_omitted?: boolean;
+  /** The diff was left out; fetch it with session.tool. */
+  has_preview?: boolean;
 }
 export interface Message {
   id: string;
@@ -36,6 +40,8 @@ export interface FileEntry {
 export interface Change {
   path: string;
   status: string;
+  /** Source path of a rename or copy. */
+  original_path?: string;
 }
 export interface Config {
   model: string;

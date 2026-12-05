@@ -1,4 +1,5 @@
 use agent_protocol::Preview;
+use agent_protocol::policy;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -79,7 +80,15 @@ pub async fn read(root: &Path, path: &str) -> Result<String> {
 }
 async fn read_for_model(root: &Path, args: &Value) -> Result<Value> {
     let path = string(args, "path")?;
+    ensure!(
+        !policy::sensitive_path(Path::new(path)),
+        "{path} is excluded by the sensitive-source policy. Ask the user for any value you need from it."
+    );
     let content = read(root, path).await?;
+    ensure!(
+        !policy::contains_private_key(&content),
+        "{path} contains private key material and is excluded by the sensitive-source policy."
+    );
     if args.get("start_line").is_none() && args.get("end_line").is_none() {
         return Ok(json!({"content":content}));
     }
@@ -170,15 +179,17 @@ pub async fn preview(root: &Path, args: &Value) -> Result<Preview> {
     let old = string(args, "old_text")?;
     let new = string(args, "new_text")?;
     ensure!(new.len() as u64 <= MAX_FILE, "Replacement exceeds 512 KiB");
-    let before = if file.exists() {
+    let existed = tokio::fs::symlink_metadata(&file).await.is_ok();
+    let before = if existed {
         read(root, path).await?
     } else {
         String::new()
     };
     let after = if old.is_empty() {
+        // Creates a new file, or fills an existing file that is empty.
         ensure!(
-            !file.exists(),
-            "Empty old_text is allowed only for a new file"
+            before.is_empty(),
+            "Empty old_text is allowed only for a new or empty file"
         );
         new.to_owned()
     } else {
@@ -193,11 +204,24 @@ pub async fn preview(root: &Path, args: &Value) -> Result<Preview> {
         path: path.into(),
         before,
         after,
+        existed: Some(existed),
     })
 }
 pub async fn apply(root: &Path, p: &Preview) -> Result<Value> {
     let file = resolve(root, &p.path)?;
-    let current = if file.exists() {
+    let exists = tokio::fs::symlink_metadata(&file).await.is_ok();
+    match p.existed {
+        Some(false) => ensure!(
+            !exists,
+            "A file appeared at this path since approval was requested; edit cancelled"
+        ),
+        Some(true) => ensure!(
+            exists,
+            "File was removed since approval was requested; edit cancelled"
+        ),
+        None => {}
+    }
+    let current = if exists {
         read(root, &p.path).await?
     } else {
         String::new()
@@ -211,6 +235,38 @@ pub async fn apply(root: &Path, p: &Preview) -> Result<Value> {
     }
     // Validate again after creating parents to catch external symlink changes.
     let file = resolve(root, &p.path)?;
+    if p.existed == Some(false) {
+        // create_new fails if the destination exists, so a file that appears
+        // in the meantime is never overwritten. It needs no hard-link
+        // support, which exFAT, FAT and some network shares lack.
+        use tokio::io::AsyncWriteExt;
+        let mut created = match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)
+            .await
+        {
+            Ok(created) => created,
+            Err(error) => {
+                ensure!(
+                    error.kind() != std::io::ErrorKind::AlreadyExists,
+                    "A file appeared at this path since approval was requested; edit cancelled"
+                );
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = async {
+            created.write_all(p.after.as_bytes()).await?;
+            created.flush().await
+        }
+        .await
+        {
+            drop(created);
+            let _ = tokio::fs::remove_file(&file).await;
+            return Err(error.into());
+        }
+        return Ok(json!({"path":p.path,"bytes":p.after.len(),"applied":true}));
+    }
     let temp = file.with_file_name(format!(".substrate-{}", uuid::Uuid::new_v4()));
     tokio::fs::write(&temp, &p.after).await?;
     if let Ok(metadata) = tokio::fs::metadata(&file).await {
@@ -231,8 +287,54 @@ impl Drop for ProcessGroup {
         }
     }
 }
+/// Decodes UTF-8 across read boundaries, holding back an incomplete trailing
+/// sequence until the next chunk arrives. Invalid bytes become U+FFFD.
+#[derive(Default)]
+struct Utf8Stream {
+    pending: Vec<u8>,
+}
+impl Utf8Stream {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut text = String::new();
+        let mut rest = self.pending.as_slice();
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    rest = &[];
+                    break;
+                }
+                Err(error) => {
+                    let (valid, after) = rest.split_at(error.valid_up_to());
+                    // from_utf8 reported this prefix as valid.
+                    text.push_str(std::str::from_utf8(valid).unwrap_or_default());
+                    match error.error_len() {
+                        Some(len) => {
+                            text.push(char::REPLACEMENT_CHARACTER);
+                            rest = &after[len..];
+                        }
+                        // Incomplete sequence at the end: wait for more bytes.
+                        None => {
+                            rest = after;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.pending = rest.to_vec();
+        text
+    }
+    fn finish(&mut self) -> String {
+        let text = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        text
+    }
+}
 async fn drain<R: AsyncRead + Unpin>(mut pipe: R, tx: mpsc::Sender<String>) -> Result<String> {
     let mut output = Vec::new();
+    let mut live = Utf8Stream::default();
     let mut buf = [0u8; 4096];
     loop {
         let n = pipe.read(&mut buf).await?;
@@ -242,10 +344,15 @@ async fn drain<R: AsyncRead + Unpin>(mut pipe: R, tx: mpsc::Sender<String>) -> R
         if output.len() < 64 * 1024 {
             let take = n.min(64 * 1024 - output.len());
             output.extend_from_slice(&buf[..take]);
-            let _ = tx
-                .send(String::from_utf8_lossy(&buf[..take]).to_string())
-                .await;
+            let text = live.push(&buf[..take]);
+            if !text.is_empty() {
+                let _ = tx.send(text).await;
+            }
         }
+    }
+    let tail = live.finish();
+    if !tail.is_empty() {
+        let _ = tx.send(tail).await;
     }
     Ok(String::from_utf8_lossy(&output).to_string())
 }
@@ -331,6 +438,10 @@ fn spawn_command(
     Ok((child, group, a, b))
 }
 pub async fn git(root: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(root, args).await?).into())
+}
+/// Run Git and return its raw standard output.
+pub async fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let result = tokio::time::timeout(
         Duration::from_secs(10),
         Command::new("git")
@@ -358,12 +469,74 @@ pub async fn git(root: &Path, args: &[&str]) -> Result<String> {
         result.stdout.len() <= 2 * 1024 * 1024,
         "Git output exceeds 2 MiB"
     );
-    Ok(String::from_utf8_lossy(&result.stdout).into())
+    Ok(result.stdout)
 }
+/// Arguments for a diff of the workspace folder against HEAD, with paths
+/// relative to the workspace even when it is a subdirectory of the repository.
+pub const WORKSPACE_DIFF: &[&str] = &[
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--relative",
+    "HEAD",
+    "--",
+    ".",
+];
+/// The workspace diff against HEAD with sensitive files left out, for any
+/// diff that is sent to a provider.
+pub async fn workspace_diff(root: &Path) -> Result<String> {
+    let diff = git(root, WORKSPACE_DIFF).await?;
+    // A hunk shows only the lines near a change, so check each file's whole
+    // committed and working content for private key material too.
+    let mut with_keys = std::collections::HashSet::new();
+    for path in policy::diff_paths(&diff) {
+        let committed = git(
+            root,
+            &[
+                "show",
+                "--no-ext-diff",
+                "--no-textconv",
+                &format!("HEAD:./{path}"),
+            ],
+        )
+        .await
+        .unwrap_or_default();
+        let working = match resolve(root, &path) {
+            Ok(file)
+                if tokio::fs::metadata(&file)
+                    .await
+                    .is_ok_and(|meta| meta.is_file() && meta.len() <= 8 * 1024 * 1024) =>
+            {
+                tokio::fs::read(file).await.unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        if policy::contains_private_key(&committed)
+            || policy::contains_private_key(&String::from_utf8_lossy(&working))
+        {
+            with_keys.insert(path);
+        }
+    }
+    Ok(policy::filter_diff_with(&diff, |path| {
+        with_keys.contains(path)
+    }))
+}
+/// Changes inside the workspace folder, with workspace-relative paths. When
+/// the workspace is a subdirectory of a repository, sibling changes are left
+/// out and Git's repository-relative paths are rewritten.
 pub async fn changes(root: &Path) -> Result<Value> {
+    let prefix = git(root, &["rev-parse", "--show-prefix"]).await?;
+    let prefix = prefix.trim_end_matches(['\r', '\n']);
     let output = git(
         root,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ],
     )
     .await?;
     let mut parts = output.split('\0');
@@ -373,12 +546,88 @@ pub async fn changes(root: &Path) -> Result<Value> {
             continue;
         }
         let status = &entry[..2];
-        changes.push(json!({"status":status.trim(),"path":&entry[3..]}));
-        if status.contains('R') || status.contains('C') {
-            parts.next();
+        // With -z, a rename or copy is followed by its source path.
+        let original = (status.contains('R') || status.contains('C'))
+            .then(|| parts.next())
+            .flatten();
+        let Some(path) = entry[3..].strip_prefix(prefix) else {
+            continue;
+        };
+        let mut change = json!({"status":status.trim(),"path":path});
+        // A source outside the workspace cannot be shown; the file reads as new.
+        if let Some(original) = original.and_then(|original| original.strip_prefix(prefix)) {
+            change["original_path"] = json!(original);
         }
+        changes.push(change);
     }
     Ok(json!(changes))
+}
+/// One side of a diff. Only `text` carries content; the others say why there
+/// is none, so a missing side is never confused with an empty file.
+fn diff_side(bytes: Option<std::io::Result<Vec<u8>>>, size: Option<u64>) -> (Value, &'static str) {
+    if size.is_some_and(|size| size > MAX_FILE) {
+        return (Value::Null, "too_large");
+    }
+    match bytes {
+        // A genuinely added or deleted side is empty text.
+        None => (json!(""), "absent"),
+        Some(Err(_)) => (Value::Null, "unreadable"),
+        Some(Ok(bytes)) if bytes.len() as u64 > MAX_FILE => (Value::Null, "too_large"),
+        Some(Ok(bytes)) if bytes.contains(&0) => (Value::Null, "binary"),
+        Some(Ok(bytes)) => match String::from_utf8(bytes) {
+            Ok(text) => (json!(text), "text"),
+            Err(_) => (Value::Null, "binary"),
+        },
+    }
+}
+/// HEAD and working-tree text for the Changes diff. A renamed or copied file
+/// compares its source path in HEAD against the new working file. Each side
+/// has a state: text, absent, binary, too_large or unreadable.
+pub async fn changed_file(root: &Path, path: &str, original: Option<&str>) -> Result<Value> {
+    let file = resolve(root, path)?;
+    let head_path = match original {
+        Some(original) => {
+            resolve(root, original)?;
+            original
+        }
+        None => path,
+    };
+    // "./" makes Git resolve the path from the workspace folder, which may be
+    // a subdirectory of the repository.
+    let object = format!("HEAD:./{head_path}");
+    let (before, before_state) = match git(root, &["cat-file", "-s", &object]).await {
+        // Not in HEAD (or no HEAD yet): the file is new.
+        Err(_) => diff_side(None, None),
+        Ok(size) => match size.trim().parse::<u64>() {
+            Ok(size) if size > MAX_FILE => diff_side(None, Some(size)),
+            Ok(_) => diff_side(
+                Some(
+                    git_bytes(root, &["cat-file", "blob", &object])
+                        .await
+                        .map_err(std::io::Error::other),
+                ),
+                None,
+            ),
+            Err(_) => diff_side(Some(Err(std::io::Error::other("size"))), None),
+        },
+    };
+    let (after, after_state) = match tokio::fs::metadata(&file).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => diff_side(None, None),
+        Err(error) => diff_side(Some(Err(error)), None),
+        Ok(metadata) if !metadata.is_file() => {
+            diff_side(Some(Err(std::io::Error::other("not a file"))), None)
+        }
+        Ok(metadata) if metadata.len() > MAX_FILE => diff_side(None, Some(metadata.len())),
+        Ok(_) => diff_side(Some(tokio::fs::read(&file).await), None),
+    };
+    Ok(json!({
+        "path": path,
+        "original_path": original,
+        "before": before,
+        "after": after,
+        "before_state": before_state,
+        "after_state": after_state,
+    }))
 }
 pub fn definitions() -> Vec<Value> {
     let defs = [
@@ -409,7 +658,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         (
             "apply_patch",
-            "Make one exact replacement or create a new file. Approval follows the current mode.",
+            "Make one exact replacement, or with an empty old_text create a new file or fill an existing empty file. Approval follows the current mode.",
             json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}),
         ),
         (
@@ -505,6 +754,42 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
     }
     Ok(())
 }
+/// Drop ripgrep `--null` result lines from files the sensitive-source policy
+/// excludes, by path or by private key content, and restore the usual
+/// `path:line` layout.
+fn filter_search_output(root: &Path, text: &str) -> String {
+    let mut allowed = std::collections::HashMap::<String, bool>::new();
+    let mut out = String::new();
+    for line in text.lines() {
+        match line.split_once('\0') {
+            Some((path, rest)) => {
+                let relative = path.strip_prefix("./").unwrap_or(path);
+                let ok = *allowed.entry(relative.to_owned()).or_insert_with(|| {
+                    !policy::sensitive_path(Path::new(relative))
+                        && std::fs::read(root.join(relative)).is_ok_and(|bytes| {
+                            !policy::contains_private_key(&String::from_utf8_lossy(&bytes))
+                        })
+                });
+                if !ok {
+                    continue;
+                }
+                // ripgrep separates a match's line number with ':' and a
+                // context line's with '-'; use the same before the path.
+                let separator = rest
+                    .chars()
+                    .find(|c| !c.is_ascii_digit())
+                    .filter(|c| *c == '-')
+                    .unwrap_or(':');
+                out.push_str(path);
+                out.push(separator);
+                out.push_str(rest);
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
 pub async fn execute(
     root: &Path,
     name: &str,
@@ -519,13 +804,7 @@ pub async fn execute(
         "list_files" => entries(root, string(args, "path")?).await,
         "web_search" => web.search(string(args, "query")?, cancel).await,
         "fetch_url" => web.fetch(string(args, "url")?, cancel).await,
-        "git_diff" => Ok(json!(
-            git(
-                root,
-                &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"]
-            )
-            .await?
-        )),
+        "git_diff" => Ok(json!(workspace_diff(root).await?)),
         "execute_command" | "run_check" => {
             command(root, string(args, "command")?, cancel, output).await
         }
@@ -541,11 +820,8 @@ pub async fn execute(
                 !Path::new(path)
                     .components()
                     .chain(scoped.components())
-                    .any(|part| {
-                        let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
-                        name == ".git" || name.starts_with(".env") || name.ends_with(".pem")
-                    }),
-                "Search path is excluded"
+                    .any(|part| policy::sensitive_path(Path::new(part.as_os_str()))),
+                "Search path is excluded by the sensitive-source policy"
             );
             let context = args["context_lines"].as_u64().unwrap_or(0).to_string();
             let mode = if args["mode"] == "regex" {
@@ -571,6 +847,9 @@ pub async fn execute(
                         "!.env*",
                         "--glob",
                         "!*.pem",
+                        // Separate the path with NUL so results can be
+                        // filtered by the sensitive-source policy below.
+                        "--null",
                         mode,
                         "--context",
                         &context,
@@ -590,7 +869,12 @@ pub async fn execute(
                 String::from_utf8_lossy(&result.stderr)
             );
             let text = String::from_utf8_lossy(&result.stdout);
-            Ok(json!(text.chars().take(24_000).collect::<String>()))
+            Ok(json!(
+                filter_search_output(root, &text)
+                    .chars()
+                    .take(24_000)
+                    .collect::<String>()
+            ))
         }
         _ => bail!("Unsupported tool"),
     }
@@ -598,6 +882,398 @@ pub async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn patches_distinguish_an_empty_file_from_no_file() {
+        let root = root();
+        std::fs::write(root.join("empty.txt"), "").unwrap();
+        // Insert into a known empty file.
+        let fill = preview(
+            &root,
+            &json!({"path":"empty.txt","old_text":"","new_text":"hello\n"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fill.existed, Some(true));
+        apply(&root, &fill).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("empty.txt")).unwrap(),
+            "hello\n"
+        );
+        // An empty old_text still cannot replace a file with content.
+        assert!(
+            preview(
+                &root,
+                &json!({"path":"empty.txt","old_text":"","new_text":"x"})
+            )
+            .await
+            .is_err()
+        );
+
+        // A pending creation is rejected if an empty file appears first.
+        let create = preview(
+            &root,
+            &json!({"path":"new.txt","old_text":"","new_text":"made\n"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(create.existed, Some(false));
+        std::fs::write(root.join("new.txt"), "").unwrap();
+        let error = apply(&root, &create).await.unwrap_err();
+        assert!(error.to_string().contains("appeared"), "{error}");
+        assert_eq!(std::fs::read_to_string(root.join("new.txt")).unwrap(), "");
+
+        // A pending fill is rejected if the empty file is removed first.
+        std::fs::write(root.join("gone.txt"), "").unwrap();
+        let fill = preview(
+            &root,
+            &json!({"path":"gone.txt","old_text":"","new_text":"x"}),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        assert!(
+            apply(&root, &fill)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("removed")
+        );
+
+        // A normal creation still works, with no temporary file left behind.
+        let create = preview(
+            &root,
+            &json!({"path":"dir/made.txt","old_text":"","new_text":"ok"}),
+        )
+        .await
+        .unwrap();
+        apply(&root, &create).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("dir/made.txt")).unwrap(),
+            "ok"
+        );
+        assert_eq!(std::fs::read_dir(root.join("dir")).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn live_output_keeps_a_character_split_across_reads() {
+        let mut stream = Utf8Stream::default();
+        let bytes = "café".as_bytes();
+        let (first, second) = bytes.split_at(bytes.len() - 1);
+        assert_eq!(stream.push(first), "caf");
+        assert_eq!(stream.push(second), "é");
+        assert_eq!(stream.finish(), "");
+        // A four-byte character split one byte at a time.
+        let emoji = "🦀".as_bytes();
+        let mut text = String::new();
+        for byte in emoji {
+            text.push_str(&stream.push(std::slice::from_ref(byte)));
+        }
+        assert_eq!(text, "🦀");
+    }
+
+    #[test]
+    fn live_output_replaces_invalid_bytes_without_waiting() {
+        let mut stream = Utf8Stream::default();
+        assert_eq!(stream.push(b"a\xffb"), "a\u{FFFD}b");
+        // A truncated sequence followed by ASCII is invalid, not incomplete.
+        assert_eq!(stream.push(b"\xc3x"), "\u{FFFD}x");
+        // A truncated sequence left at end of stream is flushed as a replacement.
+        assert_eq!(stream.push(b"\xe2\x82"), "");
+        assert_eq!(stream.finish(), "\u{FFFD}");
+    }
+
+    #[tokio::test]
+    async fn drain_streams_split_characters_intact() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let (tx, mut rx) = mpsc::channel(16);
+        let task = tokio::spawn(drain(reader, tx));
+        let bytes = "é".as_bytes();
+        writer.write_all(&bytes[..1]).await.unwrap();
+        writer.flush().await.unwrap();
+        tokio::task::yield_now().await;
+        writer.write_all(&bytes[1..]).await.unwrap();
+        drop(writer);
+        let saved = task.await.unwrap().unwrap();
+        let mut live = String::new();
+        while let Some(chunk) = rx.recv().await {
+            live.push_str(&chunk);
+        }
+        assert_eq!(live, "é");
+        assert_eq!(saved, "é");
+    }
+
+    fn git_sync(root: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[tokio::test]
+    async fn git_views_stay_inside_a_subdirectory_workspace() {
+        let repo = root();
+        git_sync(&repo, &["init", "-q"]);
+        std::fs::create_dir_all(repo.join("sub dir/nested")).unwrap();
+        std::fs::write(repo.join("sibling.txt"), "sibling\n").unwrap();
+        std::fs::write(repo.join("sub dir/file.txt"), "before\n").unwrap();
+        std::fs::write(repo.join("sub dir/nested/moved.txt"), "moved\n").unwrap();
+        std::fs::write(repo.join("outside.txt"), "outside\n").unwrap();
+        git_sync(&repo, &["add", "."]);
+        git_sync(&repo, &["commit", "-q", "-m", "init"]);
+        std::fs::write(repo.join("sibling.txt"), "changed sibling\n").unwrap();
+        std::fs::write(repo.join("sub dir/file.txt"), "after\n").unwrap();
+        std::fs::write(repo.join("sub dir/new.txt"), "new\n").unwrap();
+        git_sync(
+            &repo,
+            &["mv", "sub dir/nested/moved.txt", "sub dir/renamed.txt"],
+        );
+        git_sync(&repo, &["mv", "outside.txt", "sub dir/arrived.txt"]);
+
+        let workspace = repo.join("sub dir");
+        let scoped = changes(&workspace).await.unwrap();
+        let mut paths: Vec<_> = scoped
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["path"].as_str().unwrap(), c["original_path"].as_str()))
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                ("arrived.txt", None),
+                ("file.txt", None),
+                ("new.txt", None),
+                ("renamed.txt", Some("nested/moved.txt")),
+            ]
+        );
+
+        let diff = changed_file(&workspace, "file.txt", None).await.unwrap();
+        assert_eq!(diff["before"], "before\n");
+        assert_eq!(diff["after"], "after\n");
+        let diff = changed_file(&workspace, "renamed.txt", Some("nested/moved.txt"))
+            .await
+            .unwrap();
+        assert_eq!(diff["before"], "moved\n");
+
+        let patch = git(&workspace, WORKSPACE_DIFF).await.unwrap();
+        assert!(patch.contains("a/file.txt"), "{patch}");
+        assert!(!patch.contains("sibling"), "{patch}");
+        assert!(!patch.contains("sub dir/"), "{patch}");
+
+        // At the repository root nothing is filtered or rewritten.
+        let all = changes(&repo).await.unwrap();
+        assert!(
+            all.as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["path"] == "sibling.txt")
+        );
+        assert!(
+            all.as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["path"] == "sub dir/file.txt")
+        );
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_diff_checks_whole_files_for_private_keys() {
+        let root = root();
+        git_sync(&root, &["init", "-q"]);
+        let filler = "line\n".repeat(40);
+        let keyed = format!("-----BEGIN PRIVATE KEY-----\nSYNTHETIC_FAR_SECRET\n{filler}end\n");
+        std::fs::write(root.join("notes.txt"), &keyed).unwrap();
+        std::fs::write(root.join("old.txt"), &keyed).unwrap();
+        std::fs::write(root.join("app.txt"), "public\n").unwrap();
+        git_sync(&root, &["add", "."]);
+        git_sync(&root, &["commit", "-q", "-m", "init"]);
+        // Changes far from the key marker, so no hunk shows it.
+        std::fs::write(root.join("notes.txt"), keyed.replace("end\n", "changed\n")).unwrap();
+        std::fs::write(root.join("old.txt"), format!("{filler}end\n")).unwrap();
+        std::fs::write(root.join("app.txt"), "public changed\n").unwrap();
+
+        let diff = workspace_diff(&root).await.unwrap();
+        assert!(diff.contains("public changed"), "{diff}");
+        assert_eq!(diff.matches("diff --git").count(), 1, "{diff}");
+        assert!(
+            diff.contains("sensitive-source policy: notes.txt, old.txt"),
+            "{diff}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn diff_sides_distinguish_missing_from_unavailable_content() {
+        let root = root();
+        git_sync(&root, &["init", "-q"]);
+        let large = "x".repeat(MAX_FILE as usize + 10);
+        std::fs::write(root.join("large.txt"), &large).unwrap();
+        std::fs::write(root.join("deleted.txt"), "gone\n").unwrap();
+        std::fs::write(root.join("empty.txt"), "").unwrap();
+        std::fs::write(root.join("image.bin"), [0u8, 1, 2]).unwrap();
+        git_sync(&root, &["add", "."]);
+        git_sync(&root, &["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("large.txt"), format!("{large}y")).unwrap();
+        std::fs::remove_file(root.join("deleted.txt")).unwrap();
+        std::fs::write(root.join("empty.txt"), "now text\n").unwrap();
+        std::fs::write(root.join("image.bin"), [0u8, 3]).unwrap();
+        std::fs::write(root.join("added.txt"), "new\n").unwrap();
+        let side = |diff: &Value| {
+            (
+                diff["before_state"].as_str().unwrap().to_owned(),
+                diff["after_state"].as_str().unwrap().to_owned(),
+            )
+        };
+
+        let diff = changed_file(&root, "large.txt", None).await.unwrap();
+        assert_eq!(side(&diff), ("too_large".into(), "too_large".into()));
+        assert!(diff["before"].is_null() && diff["after"].is_null());
+
+        let diff = changed_file(&root, "deleted.txt", None).await.unwrap();
+        assert_eq!(side(&diff), ("text".into(), "absent".into()));
+        assert_eq!(
+            (diff["before"].as_str(), diff["after"].as_str()),
+            (Some("gone\n"), Some(""))
+        );
+
+        let diff = changed_file(&root, "added.txt", None).await.unwrap();
+        assert_eq!(side(&diff), ("absent".into(), "text".into()));
+
+        // A known empty file is text, not absent.
+        let diff = changed_file(&root, "empty.txt", None).await.unwrap();
+        assert_eq!(side(&diff), ("text".into(), "text".into()));
+        assert_eq!(diff["before"], "");
+
+        let diff = changed_file(&root, "image.bin", None).await.unwrap();
+        assert_eq!(side(&diff), ("binary".into(), "binary".into()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_tools_apply_the_sensitive_source_policy() {
+        let root = root();
+        git_sync(&root, &["init", "-q"]);
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(root.join("app.txt"), "needle public\n").unwrap();
+        std::fs::write(root.join(".env"), "needle SYNTHETIC_ENV_SECRET\n").unwrap();
+        std::fs::write(
+            root.join("config/server.key"),
+            "needle SYNTHETIC_KEYFILE_SECRET\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("notes.txt"),
+            "-----BEGIN PRIVATE KEY-----\nneedle SYNTHETIC_BLOCK_SECRET\n",
+        )
+        .unwrap();
+        git_sync(&root, &["add", "-f", "."]);
+        git_sync(&root, &["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("app.txt"), "needle changed\n").unwrap();
+        std::fs::write(root.join(".env"), "needle SYNTHETIC_ENV_SECRET_2\n").unwrap();
+
+        for path in [".env", "config/server.key", "notes.txt"] {
+            let error = read_for_model(&root, &json!({"path":path}))
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("sensitive-source policy"),
+                "{error}"
+            );
+        }
+        assert!(
+            read_for_model(&root, &json!({"path":"app.txt"}))
+                .await
+                .is_ok()
+        );
+
+        let web = WebTools::new("").unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let search = execute(
+            &root,
+            "search_repository",
+            &json!({"query":"needle","context_lines":1}),
+            &web,
+            &CancellationToken::new(),
+            tx.clone(),
+        )
+        .await
+        .unwrap()
+        .to_string();
+        assert!(search.contains("app.txt:1:needle changed"), "{search}");
+        assert!(!search.contains("SYNTHETIC"), "{search}");
+        assert!(!search.contains('\0'));
+
+        let diff = execute(
+            &root,
+            "git_diff",
+            &json!({}),
+            &web,
+            &CancellationToken::new(),
+            tx,
+        )
+        .await
+        .unwrap()
+        .to_string();
+        assert!(diff.contains("needle changed"), "{diff}");
+        assert!(!diff.contains("SYNTHETIC"), "{diff}");
+        assert!(diff.contains("sensitive-source policy: .env"), "{diff}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn renamed_changes_diff_against_the_original_head_path() {
+        let root = root();
+        git_sync(&root, &["init", "-q"]);
+        std::fs::create_dir_all(root.join("old dir")).unwrap();
+        std::fs::write(root.join("old dir/a file.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(root.join("pure.txt"), "same\n").unwrap();
+        git_sync(&root, &["add", "."]);
+        git_sync(&root, &["commit", "-q", "-m", "init"]);
+        git_sync(&root, &["mv", "old dir/a file.txt", "new name.txt"]);
+        git_sync(&root, &["mv", "pure.txt", "moved.txt"]);
+        std::fs::write(root.join("new name.txt"), "one\ntwo\nthree\n").unwrap();
+
+        let changes = changes(&root).await.unwrap();
+        let changes = changes.as_array().unwrap();
+        let edited = changes
+            .iter()
+            .find(|c| c["path"] == "new name.txt")
+            .unwrap();
+        assert_eq!(edited["status"], "RM");
+        assert_eq!(edited["original_path"], "old dir/a file.txt");
+        let pure = changes.iter().find(|c| c["path"] == "moved.txt").unwrap();
+        assert_eq!(pure["status"], "R");
+        assert_eq!(pure["original_path"], "pure.txt");
+        assert_eq!(changes.len(), 2);
+
+        let diff = changed_file(&root, "new name.txt", Some("old dir/a file.txt"))
+            .await
+            .unwrap();
+        assert_eq!(diff["before"], "one\ntwo\n");
+        assert_eq!(diff["after"], "one\ntwo\nthree\n");
+        let diff = changed_file(&root, "moved.txt", Some("pure.txt"))
+            .await
+            .unwrap();
+        assert_eq!(diff["before"], diff["after"]);
+        // Without the source path the new name has no HEAD content.
+        let diff = changed_file(&root, "moved.txt", None).await.unwrap();
+        assert_eq!(diff["before"], "");
+        assert_eq!(diff["before_state"], "absent");
+        assert!(
+            changed_file(&root, "moved.txt", Some("../escape"))
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn root() -> PathBuf {
         let p = std::env::temp_dir().join(format!("substrate-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&p).unwrap();
