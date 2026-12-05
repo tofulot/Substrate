@@ -63,6 +63,10 @@
       {
         "from": "resources/bin/rg",
         "to": "bin/rg"
+      },
+      {
+        "from": "LICENSE",
+        "to": "LICENSE"
       }
     ],
     "mac": {
