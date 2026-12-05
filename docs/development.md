@@ -19,7 +19,12 @@ npm run dev
 | `npm run package:mac` | An unpacked macOS app in `release/` |
 | `npm run dist:mac` | A macOS DMG in `release/` |
 
-Run the packaging commands on the target Mac architecture. The app bundle includes the Rust server and ripgrep. Local packaging copies the ripgrep executable on your PATH. CI uses a portable upstream binary verified by checksum and checks that it links only to macOS system libraries. The app is unsigned and unnotarized with the current packaging configuration.
+Run the packaging commands on the target Mac architecture. The app bundle includes the Rust server and ripgrep. Packaging copies the ripgrep named by `SUBSTRATE_RG`, or else the first `rg` on your PATH, and fails if it links to anything other than macOS system libraries. Homebrew's ripgrep links to Homebrew's PCRE2, so for local distribution builds on Apple Silicon use the same portable upstream binary as CI, verified by checksum:
+
+```sh
+bash scripts/install-ci-ripgrep.sh
+SUBSTRATE_RG="$PWD/.cache/substrate-ripgrep/ripgrep-15.2.0-aarch64-apple-darwin/rg" npm run dist:mac
+``` The app is unsigned and unnotarized with the current packaging configuration.
 
 On Apple Silicon, open the unpacked app with `open release/mac-arm64/Substrate.app`.
 

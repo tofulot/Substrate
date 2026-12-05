@@ -14,3 +14,4 @@ test-results/
 playwright-report/
 resources/bin/
 __pycache__/
+.cache/
