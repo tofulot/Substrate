@@ -226,12 +226,16 @@ export default function App() {
       live = false;
     };
   }, [session?.id, revision, filePath, fileIsOpen]);
-  async function openFile(path: string, diff = false) {
+  async function openFile(path: string, diff = false, originalPath?: string) {
     if (!session) return;
     try {
       if (diff) {
         setSelected(
-          await api.rpc<Preview>("git.file", { session_id: session.id, path }),
+          await api.rpc<Preview>("git.file", {
+            session_id: session.id,
+            path,
+            original_path: originalPath,
+          }),
         );
         setFileContent(null);
       } else {
@@ -881,7 +885,11 @@ export default function App() {
                 <>
                   <div className="editor-path">
                     <File size={13} />
-                    <span>{selected?.path || filePath}</span>
+                    <span>
+                      {selected?.original_path
+                        ? `${selected.original_path} → ${selected.path}`
+                        : selected?.path || filePath}
+                    </span>
                     <button
                       className="icon-button"
                       title="Back to files"
@@ -943,10 +951,16 @@ export default function App() {
                       <button
                         className="change-row"
                         key={change.path}
-                        onClick={() => void openFile(change.path, true)}
+                        onClick={() =>
+                          void openFile(change.path, true, change.original_path)
+                        }
                       >
                         <FileCode2 size={14} />
-                        <span>{change.path}</span>
+                        <span>
+                          {change.original_path
+                            ? `${change.original_path} → ${change.path}`
+                            : change.path}
+                        </span>
                         <code>{change.status}</code>
                       </button>
                     ))

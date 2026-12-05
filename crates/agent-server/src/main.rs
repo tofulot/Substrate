@@ -391,22 +391,12 @@ impl Server {
             )),
             "git.status" => agent_tools::changes(&self.root(p).await?).await,
             "git.file" => {
-                let root = self.root(p).await?;
-                let path = str_arg(p, "path")?;
-                agent_tools::resolve(&root, path)?;
-                let before = agent_tools::git(
-                    &root,
-                    &[
-                        "show",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        &format!("HEAD:{path}"),
-                    ],
+                agent_tools::changed_file(
+                    &self.root(p).await?,
+                    str_arg(p, "path")?,
+                    p["original_path"].as_str(),
                 )
                 .await
-                .unwrap_or_default();
-                let after = agent_tools::read(&root, path).await.unwrap_or_default();
-                Ok(json!({"path":path,"before":before,"after":after}))
             }
             _ => anyhow::bail!("Unknown method: {}", r.method),
         }
