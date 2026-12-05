@@ -415,6 +415,16 @@ def main():
         saved = client.rpc('session.resume', session_id=session)
         assert saved['messages'][-1]['content'] == 'Done. 世界'
         assert len([m for m in saved['messages'] if m['role'] == 'tool']) == 4
+        # Reopening keeps completed diffs out of the reply; they load on demand.
+        patch = next(m['tool'] for m in saved['messages'] if m.get('tool', {}).get('name') == 'apply_patch')
+        assert 'preview' not in patch and patch['has_preview'] and patch['details_omitted']
+        full = client.rpc('session.tool', session_id=session, tool_id=patch['id'])
+        assert full['preview']['after'] == 'hello substrate'
+        try:
+            client.rpc('session.tool', session_id=session, tool_id='missing')
+            raise AssertionError('unknown tool id was accepted')
+        except RuntimeError as error:
+            assert 'not found' in str(error)
         usage = client.rpc('usage.get', session_id=session)
         generation = [c for c in usage['calls'] if c['kind'] == 'generation']
         selection = [c for c in usage['calls'] if c['kind'] == 'context_selection']
@@ -454,7 +464,8 @@ def main():
         assert not (repo / 'command-ran.txt').exists()
         automatic_messages = client.rpc('session.resume', session_id=automatic)['messages']
         patch = next(m['tool'] for m in automatic_messages if m.get('tool', {}).get('name') == 'apply_patch')
-        assert patch['status'] == 'completed' and patch['preview']['after'] == 'auto applied'
+        assert patch['status'] == 'completed' and patch['has_preview']
+        assert client.rpc('session.tool', session_id=automatic, tool_id=patch['id'])['preview']['after'] == 'auto applied'
         assert not any(m['role'] == 'assistant' for m in automatic_messages)
         # A failing check forces a fix and a later shell edit makes passing evidence stale.
         behavior = client.rpc('session.create', project=str(repo))['id']
