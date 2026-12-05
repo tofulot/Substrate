@@ -82,6 +82,30 @@ pub fn provider_exclusion(path: &Path, content: &str) -> Option<&'static str> {
 /// whose text contains a private key. Each removed file is named in a note so
 /// the model knows the diff is incomplete.
 pub fn filter_diff(diff: &str) -> String {
+    filter_diff_with(diff, |_| false)
+}
+
+/// The new and old paths named by each section of a unified Git diff.
+pub fn diff_paths(diff: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for section in split_diff(diff) {
+        for path in [diff_path(section), diff_old_path(section)]
+            .into_iter()
+            .flatten()
+        {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
+/// Like [`filter_diff`], and also removes a section when `has_private_key`
+/// reports a private key in the full content of its new or old file. A hunk
+/// shows only a few lines around each change, so a key marker elsewhere in
+/// the file would otherwise go unseen.
+pub fn filter_diff_with(diff: &str, has_private_key: impl Fn(&str) -> bool) -> String {
     let mut out = String::new();
     let mut omitted = Vec::new();
     for section in split_diff(diff) {
@@ -90,6 +114,8 @@ pub fn filter_diff(diff: &str) -> String {
             .as_deref()
             .is_some_and(|p| sensitive_path(Path::new(p)))
             || diff_old_path(section).is_some_and(|p| sensitive_path(Path::new(&p)))
+            || path.as_deref().is_some_and(&has_private_key)
+            || diff_old_path(section).is_some_and(|p| has_private_key(&p))
             || contains_private_key(section)
             // Diff lines carry a leading '+', '-' or ' ' before the content.
             || section
