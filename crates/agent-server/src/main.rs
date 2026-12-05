@@ -27,6 +27,18 @@ struct Server {
     config: Arc<Mutex<Config>>,
     config_path: PathBuf,
 }
+/// A saved snapshot whose workspace can no longer be compared, for example
+/// because the folder was renamed or removed.
+fn unavailable_context(snapshot: Value, error: &anyhow::Error) -> Value {
+    json!({
+        "snapshot": snapshot,
+        "stale": false,
+        "freshness": "unavailable",
+        "unavailable_reason": agent_context::bounded(&format!("{error:#}"), 512),
+        "changed_paths": [],
+        "checked_at": agent_context::now_ms(),
+    })
+}
 /// Replace the settings file atomically: write a sibling temporary file,
 /// flush it to disk, then rename it over the old one. Readers see either the
 /// old or the new settings, never a partial file.
@@ -178,10 +190,20 @@ impl Server {
                     .await?;
                 let Some(snapshot) = snapshot else {
                     return Ok(
-                        json!({"snapshot":null,"stale":false,"changed_paths":[],"checked_at":agent_context::now_ms()}),
+                        json!({"snapshot":null,"stale":false,"freshness":"current","changed_paths":[],"checked_at":agent_context::now_ms()}),
                     );
                 };
-                let root = agent_tools::workspace(&session.project)?;
+                // A moved or deleted workspace still has its saved snapshot;
+                // only the freshness comparison is unavailable.
+                let root = match agent_tools::workspace(&session.project) {
+                    Ok(root) => root,
+                    Err(error) => {
+                        return Ok(unavailable_context(
+                            serde_json::to_value(&snapshot)?,
+                            &error,
+                        ));
+                    }
+                };
                 let head = agent_tools::git(&root, &["rev-parse", "HEAD"])
                     .await
                     .ok()
@@ -201,10 +223,19 @@ impl Server {
                         &task,
                     )
                 })
-                .await??;
+                .await?;
+                let current = match current {
+                    Ok(current) => current,
+                    Err(error) => {
+                        return Ok(unavailable_context(
+                            serde_json::to_value(&snapshot)?,
+                            &error,
+                        ));
+                    }
+                };
                 let stale = current.manifest.digest != snapshot.digest;
                 Ok(
-                    json!({"snapshot":snapshot,"stale":stale,"changed_paths":if stale{current.manifest.changes.iter().map(|c|c.path.clone()).collect::<Vec<_>>()}else{vec![]},"checked_at":agent_context::now_ms()}),
+                    json!({"snapshot":snapshot,"stale":stale,"freshness":if stale {"stale"} else {"current"},"changed_paths":if stale{current.manifest.changes.iter().map(|c|c.path.clone()).collect::<Vec<_>>()}else{vec![]},"checked_at":agent_context::now_ms()}),
                 )
             }
             "context.history" => Ok(json!(

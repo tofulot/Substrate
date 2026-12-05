@@ -513,6 +513,21 @@ def main():
         assert [m['tool']['status'] for m in behavior_messages
                 if m.get('tool', {}).get('name') == 'run_check'] == ['failed', 'completed', 'completed', 'completed']
         assert not any('False completion.' in json.dumps(e) for e in client.events)
+        # A moved workspace keeps its saved snapshot, history and usage readable.
+        movable = directory / 'movable'
+        movable.mkdir()
+        (movable / 'kept.txt').write_text('kept source')
+        moved_session = client.rpc('session.create', project=str(movable))['id']
+        saved_snapshot = client.rpc('context.get', session_id=moved_session)['snapshot']
+        assert saved_snapshot and client.rpc('context.get', session_id=moved_session)['freshness'] == 'current'
+        movable.rename(directory / 'moved-away')
+        moved = client.rpc('context.get', session_id=moved_session)
+        assert moved['freshness'] == 'unavailable' and moved['stale'] is False, moved
+        assert moved['snapshot']['id'] == saved_snapshot['id'] and moved['unavailable_reason']
+        assert client.rpc('context.history', session_id=moved_session)[0]['id'] == saved_snapshot['id']
+        assert client.rpc('context.file', session_id=moved_session, snapshot_id=saved_snapshot['id'],
+                          path='kept.txt')['content'] == 'kept source'
+        assert 'calls' in client.rpc('usage.get', session_id=moved_session)
         # Caller-required checks gate completion even when nothing was edited.
         for task, command, outcome in [('readonly_required', 'test -f hello.txt', 'agent.completed'),
                                        ('readonly_required_fail', 'test -f missing-required.txt', 'agent.failed'),

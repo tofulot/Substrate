@@ -140,6 +140,9 @@ export interface ContextSelection {
 export interface ContextState {
   snapshot: ContextSnapshot | null;
   stale: boolean;
+  /** "unavailable" when the workspace folder can't be read, e.g. it moved. */
+  freshness?: "current" | "stale" | "unavailable";
+  unavailable_reason?: string;
   changed_paths: string[];
   checked_at: number;
 }
