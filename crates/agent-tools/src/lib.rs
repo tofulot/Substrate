@@ -391,6 +391,10 @@ fn spawn_command(
     Ok((child, group, a, b))
 }
 pub async fn git(root: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(root, args).await?).into())
+}
+/// Run Git and return its raw standard output.
+pub async fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let result = tokio::time::timeout(
         Duration::from_secs(10),
         Command::new("git")
@@ -418,7 +422,7 @@ pub async fn git(root: &Path, args: &[&str]) -> Result<String> {
         result.stdout.len() <= 2 * 1024 * 1024,
         "Git output exceeds 2 MiB"
     );
-    Ok(String::from_utf8_lossy(&result.stdout).into())
+    Ok(result.stdout)
 }
 /// Arguments for a diff of the workspace folder against HEAD, with paths
 /// relative to the workspace even when it is a subdirectory of the repository.
@@ -511,10 +515,29 @@ pub async fn changes(root: &Path) -> Result<Value> {
     }
     Ok(json!(changes))
 }
+/// One side of a diff. Only `text` carries content; the others say why there
+/// is none, so a missing side is never confused with an empty file.
+fn diff_side(bytes: Option<std::io::Result<Vec<u8>>>, size: Option<u64>) -> (Value, &'static str) {
+    if size.is_some_and(|size| size > MAX_FILE) {
+        return (Value::Null, "too_large");
+    }
+    match bytes {
+        // A genuinely added or deleted side is empty text.
+        None => (json!(""), "absent"),
+        Some(Err(_)) => (Value::Null, "unreadable"),
+        Some(Ok(bytes)) if bytes.len() as u64 > MAX_FILE => (Value::Null, "too_large"),
+        Some(Ok(bytes)) if bytes.contains(&0) => (Value::Null, "binary"),
+        Some(Ok(bytes)) => match String::from_utf8(bytes) {
+            Ok(text) => (json!(text), "text"),
+            Err(_) => (Value::Null, "binary"),
+        },
+    }
+}
 /// HEAD and working-tree text for the Changes diff. A renamed or copied file
-/// compares its source path in HEAD against the new working file.
+/// compares its source path in HEAD against the new working file. Each side
+/// has a state: text, absent, binary, too_large or unreadable.
 pub async fn changed_file(root: &Path, path: &str, original: Option<&str>) -> Result<Value> {
-    resolve(root, path)?;
+    let file = resolve(root, path)?;
     let head_path = match original {
         Some(original) => {
             resolve(root, original)?;
@@ -522,21 +545,42 @@ pub async fn changed_file(root: &Path, path: &str, original: Option<&str>) -> Re
         }
         None => path,
     };
-    let before = git(
-        root,
-        &[
-            "show",
-            "--no-ext-diff",
-            "--no-textconv",
-            // "./" makes Git resolve the path from the workspace folder,
-            // which may be a subdirectory of the repository.
-            &format!("HEAD:./{head_path}"),
-        ],
-    )
-    .await
-    .unwrap_or_default();
-    let after = read(root, path).await.unwrap_or_default();
-    Ok(json!({"path":path,"original_path":original,"before":before,"after":after}))
+    // "./" makes Git resolve the path from the workspace folder, which may be
+    // a subdirectory of the repository.
+    let object = format!("HEAD:./{head_path}");
+    let (before, before_state) = match git(root, &["cat-file", "-s", &object]).await {
+        // Not in HEAD (or no HEAD yet): the file is new.
+        Err(_) => diff_side(None, None),
+        Ok(size) => match size.trim().parse::<u64>() {
+            Ok(size) if size > MAX_FILE => diff_side(None, Some(size)),
+            Ok(_) => diff_side(
+                Some(
+                    git_bytes(root, &["cat-file", "blob", &object])
+                        .await
+                        .map_err(std::io::Error::other),
+                ),
+                None,
+            ),
+            Err(_) => diff_side(Some(Err(std::io::Error::other("size"))), None),
+        },
+    };
+    let (after, after_state) = match tokio::fs::metadata(&file).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => diff_side(None, None),
+        Err(error) => diff_side(Some(Err(error)), None),
+        Ok(metadata) if !metadata.is_file() => {
+            diff_side(Some(Err(std::io::Error::other("not a file"))), None)
+        }
+        Ok(metadata) if metadata.len() > MAX_FILE => diff_side(None, Some(metadata.len())),
+        Ok(_) => diff_side(Some(tokio::fs::read(&file).await), None),
+    };
+    Ok(json!({
+        "path": path,
+        "original_path": original,
+        "before": before,
+        "after": after,
+        "before_state": before_state,
+        "after_state": after_state,
+    }))
 }
 pub fn definitions() -> Vec<Value> {
     let defs = [
@@ -946,6 +990,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn diff_sides_distinguish_missing_from_unavailable_content() {
+        let root = root();
+        git_sync(&root, &["init", "-q"]);
+        let large = "x".repeat(MAX_FILE as usize + 10);
+        std::fs::write(root.join("large.txt"), &large).unwrap();
+        std::fs::write(root.join("deleted.txt"), "gone\n").unwrap();
+        std::fs::write(root.join("empty.txt"), "").unwrap();
+        std::fs::write(root.join("image.bin"), [0u8, 1, 2]).unwrap();
+        git_sync(&root, &["add", "."]);
+        git_sync(&root, &["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("large.txt"), format!("{large}y")).unwrap();
+        std::fs::remove_file(root.join("deleted.txt")).unwrap();
+        std::fs::write(root.join("empty.txt"), "now text\n").unwrap();
+        std::fs::write(root.join("image.bin"), [0u8, 3]).unwrap();
+        std::fs::write(root.join("added.txt"), "new\n").unwrap();
+        let side = |diff: &Value| {
+            (
+                diff["before_state"].as_str().unwrap().to_owned(),
+                diff["after_state"].as_str().unwrap().to_owned(),
+            )
+        };
+
+        let diff = changed_file(&root, "large.txt", None).await.unwrap();
+        assert_eq!(side(&diff), ("too_large".into(), "too_large".into()));
+        assert!(diff["before"].is_null() && diff["after"].is_null());
+
+        let diff = changed_file(&root, "deleted.txt", None).await.unwrap();
+        assert_eq!(side(&diff), ("text".into(), "absent".into()));
+        assert_eq!(
+            (diff["before"].as_str(), diff["after"].as_str()),
+            (Some("gone\n"), Some(""))
+        );
+
+        let diff = changed_file(&root, "added.txt", None).await.unwrap();
+        assert_eq!(side(&diff), ("absent".into(), "text".into()));
+
+        // A known empty file is text, not absent.
+        let diff = changed_file(&root, "empty.txt", None).await.unwrap();
+        assert_eq!(side(&diff), ("text".into(), "text".into()));
+        assert_eq!(diff["before"], "");
+
+        let diff = changed_file(&root, "image.bin", None).await.unwrap();
+        assert_eq!(side(&diff), ("binary".into(), "binary".into()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn model_tools_apply_the_sensitive_source_policy() {
         let root = root();
         git_sync(&root, &["init", "-q"]);
@@ -1054,6 +1145,7 @@ mod tests {
         // Without the source path the new name has no HEAD content.
         let diff = changed_file(&root, "moved.txt", None).await.unwrap();
         assert_eq!(diff["before"], "");
+        assert_eq!(diff["before_state"], "absent");
         assert!(
             changed_file(&root, "moved.txt", Some("../escape"))
                 .await

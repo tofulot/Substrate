@@ -52,6 +52,23 @@ import type { Preview } from "./view-types";
 // The harness accepts tasks of at most this many UTF-8 bytes.
 const MAX_TASK_BYTES = 64_000;
 
+// Explain a diff side that has no text, instead of showing it as empty.
+function diffProblem(preview: Preview | null): string | null {
+  if (!preview) return null;
+  const reasons: Record<string, string> = {
+    binary: "is a binary or non-UTF-8 file",
+    too_large: "is larger than 512 KiB",
+    unreadable: "could not be read",
+  };
+  const problems = [
+    ["The committed version", preview.before_state],
+    ["The working file", preview.after_state],
+  ]
+    .filter(([, state]) => state && reasons[state])
+    .map(([side, state]) => `${side} ${reasons[state!]}.`);
+  return problems.length ? problems.join(" ") : null;
+}
+
 const CodeView = lazy(() => import("./components/CodeView"));
 const Insights = lazy(() => import("./components/Insights"));
 const Terminal = lazy(() => import("./components/Terminal"));
@@ -229,6 +246,12 @@ export default function App() {
       live = false;
     };
   }, [session?.id, revision, filePath, fileIsOpen]);
+  // Choosing a tab shows that tab's content, closing any open file or diff.
+  function selectTab(next: "files" | "changes" | "insights") {
+    setTab(next);
+    setSelected(null);
+    setFileContent(null);
+  }
   async function openFile(path: string, diff = false, originalPath?: string) {
     if (!session) return;
     try {
@@ -889,25 +912,21 @@ export default function App() {
           <div className="inspector-tabs">
             <button
               className={tab === "files" ? "active" : ""}
-              onClick={() => setTab("files")}
+              onClick={() => selectTab("files")}
             >
               <Files size={14} />
               Files
             </button>
             <button
               className={tab === "changes" ? "active" : ""}
-              onClick={() => setTab("changes")}
+              onClick={() => selectTab("changes")}
             >
               <GitCompareArrows size={14} />
               Changes <span>{changes.length}</span>
             </button>
             <button
               className={tab === "insights" ? "active" : ""}
-              onClick={() => {
-                setTab("insights");
-                setSelected(null);
-                setFileContent(null);
-              }}
+              onClick={() => selectTab("insights")}
             >
               <Activity size={14} />
               Insights
@@ -936,19 +955,29 @@ export default function App() {
                       <X size={14} />
                     </button>
                   </div>
-                  <div className="code-container">
-                    <Suspense
-                      fallback={
-                        <div className="panel-empty">Loading editor…</div>
-                      }
-                    >
-                      <CodeView
-                        path={selected?.path || filePath}
-                        content={selected?.after ?? fileContent ?? ""}
-                        before={selected?.before}
-                      />
-                    </Suspense>
-                  </div>
+                  {diffProblem(selected) ? (
+                    <div className="panel-empty" role="alert">
+                      <FileCode2 size={24} />
+                      <p>This diff can’t be shown.</p>
+                      <small>{diffProblem(selected)}</small>
+                    </div>
+                  ) : (
+                    <div className="code-container">
+                      <Suspense
+                        fallback={
+                          <div className="panel-empty">Loading editor…</div>
+                        }
+                      >
+                        <CodeView
+                          path={selected?.path || filePath}
+                          content={selected?.after ?? fileContent ?? ""}
+                          before={
+                            selected ? (selected.before ?? "") : undefined
+                          }
+                        />
+                      </Suspense>
+                    </div>
+                  )}
                 </>
               ) : tab === "insights" ? (
                 <Suspense
