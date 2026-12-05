@@ -93,6 +93,7 @@ jobs:
         working-directory: release/publish
         run: |
           hdiutil verify "Substrate-${VERSION}-macOS-arm64.dmg"
+          cmp ../../LICENSE mac-arm64/Substrate.app/Contents/Resources/LICENSE
           python3 -m zipfile --test "Substrate-${VERSION}-macOS-arm64.zip"
           shasum -a 256 "Substrate-${VERSION}-macOS-arm64.dmg" "Substrate-${VERSION}-macOS-arm64.zip" > SHA256SUMS.txt
       - name: Upload release downloads

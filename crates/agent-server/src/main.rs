@@ -27,6 +27,29 @@ struct Server {
     config: Arc<Mutex<Config>>,
     config_path: PathBuf,
 }
+/// Replace the settings file atomically: write a sibling temporary file,
+/// flush it to disk, then rename it over the old one. Readers see either the
+/// old or the new settings, never a partial file.
+async fn write_config(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let name = path
+        .file_name()
+        .context("Settings path has no file name")?
+        .to_string_lossy();
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let result = async {
+        let mut file = tokio::fs::File::create(&temp).await?;
+        file.write_all(bytes).await?;
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(&temp, path).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&temp).await;
+    }
+    Ok(result?)
+}
 fn str_arg<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
     agent_tools::string(p, k)
 }
@@ -78,16 +101,19 @@ impl Server {
                     (32 * 1024..=4 * 1024 * 1024).contains(&budget),
                     "Repository context budget must be 32 KiB–4 MiB"
                 );
-                c.context_budget_bytes = budget;
-                c.model = model.into();
-                c.max_steps = max_steps;
-                tokio::fs::write(
+                // Persist first; the live settings change only once the file
+                // holds them, so a failed save leaves both as they were.
+                write_config(
                     &self.config_path,
-                    serde_json::to_vec(
+                    &serde_json::to_vec(
                         &json!({"model":model,"max_steps":max_steps,"context_budget_bytes":budget}),
                     )?,
                 )
-                .await?;
+                .await
+                .context("Saving settings")?;
+                c.context_budget_bytes = budget;
+                c.model = model.into();
+                c.max_steps = max_steps;
                 Ok(json!(true))
             }
             "models.list" => {
@@ -403,7 +429,12 @@ impl Server {
                 Ok(json!(true))
             }
             "files.list" => {
-                agent_tools::entries(&self.root(p).await?, p["path"].as_str().unwrap_or("")).await
+                agent_tools::entries(
+                    &self.root(p).await?,
+                    p["path"].as_str().unwrap_or(""),
+                    p["offset"].as_u64().unwrap_or(0) as usize,
+                )
+                .await
             }
             "files.read" => Ok(
                 json!({"content":agent_tools::read(&self.root(p).await?,str_arg(p,"path")?).await?}),
@@ -624,6 +655,29 @@ mod tests {
         let before = pending.clone();
         compact_tool(&mut pending);
         assert_eq!(pending, before);
+    }
+
+    #[tokio::test]
+    async fn settings_writes_replace_the_file_or_leave_it() {
+        let dir = std::env::temp_dir().join(format!("substrate-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        write_config(&path, b"{\"max_steps\":64}").await.unwrap();
+        write_config(&path, b"{\"max_steps\":96}").await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"max_steps\":96}");
+        // A directory in the way makes the rename fail; nothing is left behind.
+        let blocked = dir.join("blocked.json");
+        std::fs::create_dir_all(blocked.join("x")).unwrap();
+        assert!(write_config(&blocked, b"{}").await.is_err());
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(
+            names.iter().all(|name| !name.ends_with(".tmp")),
+            "{names:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

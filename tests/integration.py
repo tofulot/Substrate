@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import subprocess
 import sqlite3
 import sys
@@ -688,6 +689,19 @@ def main():
         client.rpc('config.update', model='subq-savant-1.4', max_steps=96)
         client.rpc('config.update', model='subq-savant-1.4', context_budget_bytes=32*1024)
         assert client.rpc('config.get')['max_steps'] == 96
+        # A settings save that cannot be written changes nothing, live or on disk.
+        config_file = directory / 'data' / 'config.json'
+        saved_config = config_file.read_bytes()
+        config_file.unlink()
+        (config_file / 'blocker').mkdir(parents=True)
+        try:
+            client.rpc('config.update', model='subq-savant-1.4', max_steps=11)
+            raise AssertionError('unwritable settings were accepted')
+        except RuntimeError as error:
+            assert 'Saving settings' in str(error), error
+        assert client.rpc('config.get')['max_steps'] == 96
+        shutil.rmtree(config_file)
+        config_file.write_bytes(saved_config)
         for task, strategy in [('selection_semantic', 'snap'), ('snap_unavailable invoice', 'fallback'), ('snap_uncertain invoice', 'fallback'), ('snap_invalid invoice', 'fallback')]:
             selected = client.rpc('session.create', project=str(selective))['id']
             initial = client.rpc('context.get', session_id=selected)['snapshot']

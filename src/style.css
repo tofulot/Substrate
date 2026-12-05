@@ -1178,6 +1178,12 @@ select:focus {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.file-more {
+  font-style: italic;
+}
+.file-more:disabled {
+  cursor: progress;
+}
 .file-chevron {
   width: 10px;
   display: flex;
