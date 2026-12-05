@@ -199,11 +199,30 @@ impl Server {
                 let jobs = self.runtime.jobs.lock().await;
                 let job = jobs.get(&session.id);
                 let mut result = serde_json::to_value(session)?;
+                if let Some(messages) = result["messages"].as_array_mut() {
+                    for message in messages {
+                        if let Some(tool) = message.get_mut("tool") {
+                            compact_tool(tool);
+                        }
+                    }
+                }
                 result["running"] = json!(job.is_some());
                 if let Some(job) = job {
                     result["approval_mode"] = json!(*job.approval_mode.borrow());
                 }
                 Ok(result)
+            }
+            // Full detail for one tool card, which session.resume may compact.
+            "session.tool" => {
+                let session = self.storage.get(str_arg(p, "session_id")?).await?;
+                let tool_id = str_arg(p, "tool_id")?;
+                let tool = session
+                    .messages
+                    .into_iter()
+                    .filter_map(|message| message.tool)
+                    .find(|tool| tool.id == tool_id)
+                    .context("Tool activity not found")?;
+                Ok(serde_json::to_value(tool)?)
             }
             "agent.start" => {
                 let sid = str_arg(p, "session_id")?.to_owned();
@@ -409,6 +428,65 @@ impl Server {
         }
     }
 }
+/// Tool output kept inline when a conversation is reopened.
+const RESUME_OUTPUT_BYTES: usize = 16 * 1024;
+/// Largest reply the harness writes. The desktop rejects frames over 8 MiB,
+/// so anything bigger becomes an ordinary error instead of a disconnect.
+const MAX_RESPONSE_BYTES: usize = 7 * 1024 * 1024;
+/// Keep a reopened conversation small: completed tool cards keep a bounded
+/// output excerpt and short arguments, and fetch the rest with session.tool.
+/// Pending approvals keep everything so they can still be reviewed.
+fn compact_tool(tool: &mut Value) {
+    if tool["status"] == "approval" {
+        return;
+    }
+    let mut omitted = false;
+    if let Some(output) = tool["output"].as_str()
+        && output.len() > RESUME_OUTPUT_BYTES
+    {
+        let mut end = RESUME_OUTPUT_BYTES;
+        while !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        tool["output"] = json!(&output[..end]);
+        omitted = true;
+    }
+    if let Some(object) = tool.as_object_mut()
+        && object.remove("preview").is_some()
+    {
+        object.insert("has_preview".into(), json!(true));
+        omitted = true;
+    }
+    if let Some(arguments) = tool["arguments"].as_object_mut() {
+        for value in arguments.values_mut() {
+            if value.as_str().is_some_and(|text| text.len() > 1024) {
+                *value = json!("[omitted]");
+                omitted = true;
+            }
+        }
+    }
+    if omitted {
+        tool["details_omitted"] = json!(true);
+    }
+}
+fn reply(id: Value, result: Result<Value>) -> Value {
+    let value = match result {
+        Ok(result) => success(id.clone(), result),
+        Err(e) => return failure(id, -32000, &e.to_string()),
+    };
+    let size = serde_json::to_vec(&value).map_or(usize::MAX, |bytes| bytes.len());
+    if size > MAX_RESPONSE_BYTES {
+        return failure(
+            id,
+            -32001,
+            &format!(
+                "Response too large to send ({:.1} MiB). Open the items individually.",
+                size as f64 / (1024.0 * 1024.0)
+            ),
+        );
+    }
+    value
+}
 async fn agent_models_list(key: String) -> Result<Value> {
     agent_models::Subquadratic::new(key)?.models().await
 }
@@ -498,10 +576,7 @@ async fn main() -> Result<()> {
                 let s = server.clone();
                 let tx = tx.clone();
                 tokio::spawn(async move {
-                    let value = match s.dispatch(&r).await {
-                        Ok(result) => success(r.id, result),
-                        Err(e) => failure(r.id, -32000, &e.to_string()),
-                    };
+                    let value = reply(r.id.clone(), s.dispatch(&r).await);
                     let _ = tx.send(value).await;
                 });
             }
@@ -516,4 +591,52 @@ async fn main() -> Result<()> {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     writer.abort();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_compacts_completed_tools_but_not_pending_approvals() {
+        let big = "é".repeat(RESUME_OUTPUT_BYTES);
+        let mut completed = json!({
+            "id":"t1","name":"apply_patch","status":"completed",
+            "arguments":{"path":"a.txt","new_text":big.clone()},
+            "output":big.clone(),
+            "preview":{"path":"a.txt","before":"","after":big.clone()}
+        });
+        compact_tool(&mut completed);
+        assert_eq!(completed["details_omitted"], true);
+        assert_eq!(completed["has_preview"], true);
+        assert!(completed.get("preview").is_none());
+        assert_eq!(completed["arguments"]["path"], "a.txt");
+        assert_eq!(completed["arguments"]["new_text"], "[omitted]");
+        let output = completed["output"].as_str().unwrap();
+        assert!(output.len() <= RESUME_OUTPUT_BYTES && output.chars().all(|c| c == 'é'));
+
+        let mut small = json!({"id":"t2","name":"read_file","status":"completed","arguments":{"path":"b"},"output":"ok"});
+        let before = small.clone();
+        compact_tool(&mut small);
+        assert_eq!(small, before);
+
+        let mut pending = json!({"id":"t3","name":"apply_patch","status":"approval","arguments":{"path":"c"},"preview":{"path":"c","before":"","after":big}});
+        let before = pending.clone();
+        compact_tool(&mut pending);
+        assert_eq!(pending, before);
+    }
+
+    #[test]
+    fn oversized_replies_become_errors() {
+        let ok = reply(json!(1), Ok(json!("small")));
+        assert_eq!(ok["result"], "small");
+        let big = reply(json!(2), Ok(json!("x".repeat(MAX_RESPONSE_BYTES))));
+        assert_eq!(big["id"], 2);
+        assert!(
+            big["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Response too large")
+        );
+    }
 }
