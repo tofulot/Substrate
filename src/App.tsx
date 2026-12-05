@@ -494,8 +494,8 @@ export default function App() {
           <div className="local-note">
             <span className="tiny-orbit" />
             <div>
-              <strong>Built on your machine.</strong>
-              <span>Conversations stay local.</span>
+              <strong>Chats are saved on this Mac.</strong>
+              <span>Tasks and selected code go to Subquadratic.</span>
             </div>
           </div>
           <button
