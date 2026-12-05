@@ -39,6 +39,20 @@ These tests use local HTTP fixtures for SubQ streaming and the Decisions API. Th
 
 The [pull request workflow](../.github/workflows/pr-checks.yml) runs source and harness checks on every PR. It skips the Electron build and desktop smoke test when changes are limited to `README.md`, `docs/`, and `.github/readme/`. Failed desktop runs upload any screenshots they captured.
 
+## Dependency advisories
+
+The [Rust advisories workflow](../.github/workflows/rust-advisories.yml) checks the checked-in `Cargo.lock` against the [RustSec advisory database](https://rustsec.org/) with `cargo audit`. It runs on pull requests that change Cargo manifests, the lockfile or the audit setup, on pushes to `main`, and every Monday, because new advisories are published against lockfiles that have not changed. The release workflow runs the same check before it builds. Run it locally with:
+
+```sh
+bash scripts/audit-rust.sh
+```
+
+Vulnerabilities, unmaintained crates, unsound crates and yanked versions all fail the check. When it fails:
+
+1. Update the affected crate with `cargo update -p <crate>`, or move the direct dependency that pulls it in to a release that no longer uses the affected version. Raise the version requirement in `Cargo.toml` when an older version must not be selected again.
+2. For an unmaintained crate, replace it with a maintained alternative or remove the use.
+3. Only if no fix is available yet, and the advisory has been reviewed for reachability in Substrate, add its ID to `ignore` in [`.cargo/audit.toml`](../.cargo/audit.toml). Give it a comment with the reason, who reviewed it, and the issue that tracks removing the exception.
+
 ## Context evaluation
 
 Run the scripted evaluation locally or use **Actions → Context evaluation → Run workflow** on GitHub.
