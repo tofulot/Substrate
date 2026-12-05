@@ -31,7 +31,8 @@ interface State {
   createProject(name: string): Promise<void>;
   selectSession(id: string): Promise<void>;
   newSession(): Promise<void>;
-  send(task: string): Promise<void>;
+  /** Resolves true once the harness accepts the task. */
+  send(task: string): Promise<boolean>;
   setApprovalMode(mode: ApprovalMode): Promise<void>;
   event(event: AgentEvent): void;
   refreshSessions(): Promise<void>;
@@ -123,14 +124,14 @@ export const useStore = create<State>((set, get) => ({
       changingApprovalMode ||
       !task.trim()
     )
-      return;
+      return false;
     if (!config?.has_key) {
       set({ settings: true });
-      return;
+      return false;
     }
     if (!session) {
       await get().openProject();
-      return;
+      return false;
     }
     set({
       running: session.id,
@@ -151,9 +152,11 @@ export const useStore = create<State>((set, get) => ({
         task,
         approval_mode: approvalMode,
       });
+      return true;
     } catch (error) {
       set({ running: null, session });
       get().setError(error);
+      return false;
     } finally {
       set({ starting: false });
     }

@@ -49,6 +49,9 @@ import Settings from "./components/Settings";
 import ToolCard from "./components/ToolCard";
 import type { Preview } from "./view-types";
 
+// The harness accepts tasks of at most this many UTF-8 bytes.
+const MAX_TASK_BYTES = 64_000;
+
 const CodeView = lazy(() => import("./components/CodeView"));
 const Insights = lazy(() => import("./components/Insights"));
 const Terminal = lazy(() => import("./components/Terminal"));
@@ -263,7 +266,20 @@ export default function App() {
       setApproving(false);
     }
   }
+  const draftBytes = useMemo(
+    () => new TextEncoder().encode(draft.trim()).length,
+    [draft],
+  );
+  const draftTooLong = draftBytes > MAX_TASK_BYTES;
   function submit() {
+    if (draftTooLong) {
+      useStore
+        .getState()
+        .setError(
+          `This message is ${draftBytes.toLocaleString()} bytes. Shorten it to ${MAX_TASK_BYTES.toLocaleString()} bytes or fewer.`,
+        );
+      return;
+    }
     if (
       !draft.trim() ||
       running ||
@@ -281,9 +297,19 @@ export default function App() {
       return;
     }
     const task = draft.trim();
+    const key = draftKey;
     setDraft("");
     stick.current = true;
-    void useStore.getState().send(task);
+    void useStore
+      .getState()
+      .send(task)
+      .then((started) => {
+        // Restore the prompt if the start failed, unless a new one was typed.
+        if (!started)
+          setDrafts((current) =>
+            current[key] ? current : { ...current, [key]: task },
+          );
+      });
   }
   const searchTerm = query.trim().toLowerCase();
   const projectGroups = useMemo(() => {
@@ -778,6 +804,7 @@ export default function App() {
                     className="send-button"
                     disabled={
                       !draft.trim() ||
+                      draftTooLong ||
                       starting ||
                       navigationDisabled ||
                       changingApprovalMode
@@ -801,10 +828,17 @@ export default function App() {
                   </button>
                 )}
               </span>
-              <span>
-                ↵ to send <span className="caption-dot">·</span> shift ↵ for a
-                new line
-              </span>
+              {draftTooLong ? (
+                <span role="status">
+                  {draftBytes.toLocaleString()} /{" "}
+                  {MAX_TASK_BYTES.toLocaleString()} bytes · shorten to send
+                </span>
+              ) : (
+                <span>
+                  ↵ to send <span className="caption-dot">·</span> shift ↵ for a
+                  new line
+                </span>
+              )}
             </div>
           </div>
         </section>
