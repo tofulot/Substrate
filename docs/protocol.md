@@ -25,7 +25,7 @@ The transport is UTF-8, newline-delimited JSON-RPC 2.0 over stdin/stdout. Each r
 | `config.update` | `model`, optional `max_steps` (1–128 model turns, 64 by default), `context_budget_bytes` (32 KiB–4 MiB) | save non-secret configuration |
 | `config.credentials` | `key` | in-memory credential update; main-process-only, excluded from renderer allowlist |
 | `config.web_search_credentials` | `key` | in-memory Brave Search credential update, excluded from renderer allowlist |
-| `context.get` | `session_id`, optional `snapshot_id` | manifest, current workspace freshness, changed paths, check time; no source bodies |
+| `context.get` | `session_id`, optional `snapshot_id` | manifest, `freshness` (`current`, `stale`, or `unavailable` with `unavailable_reason` when the workspace folder was moved or removed), changed paths, check time; no source bodies |
 | `context.refresh` | `session_id` | capture current source when idle; automatic between agent model turns |
 | `context.history` | `session_id` | latest 30 snapshot summaries |
 | `context.file` | `session_id`, `snapshot_id`, `path` | immutable historical source; snapshot ownership is checked |

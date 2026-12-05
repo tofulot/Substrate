@@ -52,7 +52,9 @@ export default function Insights({
       if (fetching) return;
       fetching = true;
       try {
-        const [context, versions, report] = await Promise.all([
+        // Each part renders on its own, so one failed request (such as a
+        // moved workspace) doesn't hide the stored history and usage.
+        const [context, versions, report] = await Promise.allSettled([
           api.rpc<ContextState>("context.get", {
             session_id: session,
             ...(selected ? { snapshot_id: selected } : {}),
@@ -61,13 +63,15 @@ export default function Insights({
           api.rpc<UsageReport>("usage.get", { session_id: session }),
         ]);
         if (alive) {
-          setState(context);
-          setHistory(versions);
-          setUsage(report);
-          setError("");
+          if (context.status === "fulfilled") setState(context.value);
+          if (versions.status === "fulfilled") setHistory(versions.value);
+          if (report.status === "fulfilled") setUsage(report.value);
+          const failed = [context, versions, report].find(
+            (result): result is PromiseRejectedResult =>
+              result.status === "rejected",
+          );
+          setError(failed ? (failed.reason as Error).message : "");
         }
-      } catch (e) {
-        if (alive) setError((e as Error).message);
       } finally {
         fetching = false;
       }
@@ -116,6 +120,7 @@ export default function Insights({
     }
   }
   const snapshot = state?.snapshot;
+  const unavailable = state?.freshness === "unavailable";
   const selection = snapshot?.selection;
   const ranks = new Map(selection?.ranks.map((r) => [r.path, r]));
   const calls = usage?.calls || [];
@@ -154,7 +159,7 @@ export default function Insights({
                 : "Capture current workspace"
             }
             aria-label="Refresh context snapshot"
-            disabled={!!running || busy}
+            disabled={!!running || busy || unavailable}
             onClick={() => void refresh()}
           >
             <RefreshCw size={13} className={busy ? "spin" : ""} />
@@ -164,9 +169,15 @@ export default function Insights({
           <>
             <div className="context-version">
               <strong>Snapshot v{snapshot.revision}</strong>
-              <span className={state.stale ? "context-stale" : "context-fresh"}>
-                {state.stale ? "Workspace changed" : "Matches workspace"}
-              </span>
+              {unavailable ? (
+                <span className="context-stale">Workspace unavailable</span>
+              ) : (
+                <span
+                  className={state.stale ? "context-stale" : "context-fresh"}
+                >
+                  {state.stale ? "Workspace changed" : "Matches workspace"}
+                </span>
+              )}
             </div>
             <p className="insights-note">
               Checked {new Date(state.checked_at).toLocaleTimeString()}. Changes
@@ -233,6 +244,13 @@ export default function Insights({
                   reused after an edit.
                 </span>
               </div>
+            )}
+            {unavailable && (
+              <p className="context-warning">
+                The workspace folder can’t be read, so this saved snapshot can’t
+                be compared with it. It may have been moved or removed.
+                {state.unavailable_reason && <> ({state.unavailable_reason})</>}
+              </p>
             )}
             {state.stale && (
               <p className="context-warning">
