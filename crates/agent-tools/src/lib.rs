@@ -373,12 +373,41 @@ pub async fn changes(root: &Path) -> Result<Value> {
             continue;
         }
         let status = &entry[..2];
-        changes.push(json!({"status":status.trim(),"path":&entry[3..]}));
-        if status.contains('R') || status.contains('C') {
-            parts.next();
+        let mut change = json!({"status":status.trim(),"path":&entry[3..]});
+        // With -z, a rename or copy is followed by its source path.
+        if (status.contains('R') || status.contains('C'))
+            && let Some(original) = parts.next()
+        {
+            change["original_path"] = json!(original);
         }
+        changes.push(change);
     }
     Ok(json!(changes))
+}
+/// HEAD and working-tree text for the Changes diff. A renamed or copied file
+/// compares its source path in HEAD against the new working file.
+pub async fn changed_file(root: &Path, path: &str, original: Option<&str>) -> Result<Value> {
+    resolve(root, path)?;
+    let head_path = match original {
+        Some(original) => {
+            resolve(root, original)?;
+            original
+        }
+        None => path,
+    };
+    let before = git(
+        root,
+        &[
+            "show",
+            "--no-ext-diff",
+            "--no-textconv",
+            &format!("HEAD:{head_path}"),
+        ],
+    )
+    .await
+    .unwrap_or_default();
+    let after = read(root, path).await.unwrap_or_default();
+    Ok(json!({"path":path,"original_path":original,"before":before,"after":after}))
 }
 pub fn definitions() -> Vec<Value> {
     let defs = [
@@ -598,6 +627,62 @@ pub async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn git_sync(root: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[tokio::test]
+    async fn renamed_changes_diff_against_the_original_head_path() {
+        let root = root();
+        git_sync(&root, &["init", "-q"]);
+        std::fs::create_dir_all(root.join("old dir")).unwrap();
+        std::fs::write(root.join("old dir/a file.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(root.join("pure.txt"), "same\n").unwrap();
+        git_sync(&root, &["add", "."]);
+        git_sync(&root, &["commit", "-q", "-m", "init"]);
+        git_sync(&root, &["mv", "old dir/a file.txt", "new name.txt"]);
+        git_sync(&root, &["mv", "pure.txt", "moved.txt"]);
+        std::fs::write(root.join("new name.txt"), "one\ntwo\nthree\n").unwrap();
+
+        let changes = changes(&root).await.unwrap();
+        let changes = changes.as_array().unwrap();
+        let edited = changes
+            .iter()
+            .find(|c| c["path"] == "new name.txt")
+            .unwrap();
+        assert_eq!(edited["status"], "RM");
+        assert_eq!(edited["original_path"], "old dir/a file.txt");
+        let pure = changes.iter().find(|c| c["path"] == "moved.txt").unwrap();
+        assert_eq!(pure["status"], "R");
+        assert_eq!(pure["original_path"], "pure.txt");
+        assert_eq!(changes.len(), 2);
+
+        let diff = changed_file(&root, "new name.txt", Some("old dir/a file.txt"))
+            .await
+            .unwrap();
+        assert_eq!(diff["before"], "one\ntwo\n");
+        assert_eq!(diff["after"], "one\ntwo\nthree\n");
+        let diff = changed_file(&root, "moved.txt", Some("pure.txt"))
+            .await
+            .unwrap();
+        assert_eq!(diff["before"], diff["after"]);
+        // Without the source path the new name has no HEAD content.
+        let diff = changed_file(&root, "moved.txt", None).await.unwrap();
+        assert_eq!(diff["before"], "");
+        assert!(
+            changed_file(&root, "moved.txt", Some("../escape"))
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn root() -> PathBuf {
         let p = std::env::temp_dir().join(format!("substrate-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&p).unwrap();
