@@ -107,6 +107,12 @@ class Model(BaseHTTPRequestHandler):
             else:
                 events = call('run_check', {'command': json.loads(required.group(1))[0],
                                             'purpose': 'Run the caller-required check'})
+        elif task == 'large_read_plain':
+            # Reads a file too large for the snapshot with a shell command, then answers.
+            if not outputs:
+                events = call('execute_command', {'command': 'wc -l big.txt'})
+            else:
+                events = [{"choices": [{"delta": {"content": "Large read answered."}}]}]
         elif task.startswith('large_edit'):
             # Edits a file too large for the snapshot, then tries to finish early.
             if not outputs:
@@ -577,8 +583,10 @@ def main():
                        if m['role'] == 'assistant']
             assert replies == (['Read-only answer.'] if outcome == 'agent.completed' else []), replies
         # A shell edit to a tracked file too large for the snapshot still needs
-        # verification; without Git, an incomplete scan is treated the same way.
-        for label, use_git in [('large_edit_git', True), ('large_edit_plain', False)]:
+        # verification; without Git, skipped files are stamped by size and mtime.
+        # A read-only command in a plain folder with a large file needs no check.
+        for label, use_git in [('large_edit_git', True), ('large_edit_plain', False),
+                               ('large_read_plain', False)]:
             large_repo = directory / label
             large_repo.mkdir()
             (large_repo / 'big.txt').write_text('line\n' * 30000)
@@ -591,13 +599,18 @@ def main():
             large = client.rpc('session.create', project=str(large_repo))['id']
             for_large = lambda params: params.get('session_id') == large
             client.rpc('agent.start', session_id=large, task=label)
-            for name in ['execute_command', 'run_check']:
+            names = ['execute_command'] if label == 'large_read_plain' else ['execute_command', 'run_check']
+            for name in names:
                 approval = client.wait('tool.approval.required', for_large)['tool']
                 assert approval['name'] == name, (label, approval['name'])
                 client.rpc('tool.approve', session_id=large, tool_id=approval['id'])
             client.wait('agent.completed', for_large)
             large_replies = [m['content'] for m in client.rpc('session.resume', session_id=large)['messages']
                              if m['role'] == 'assistant']
+            if label == 'large_read_plain':
+                assert large_replies == ['Large read answered.'], (label, large_replies)
+                assert large_repo.joinpath('big.txt').read_text() == 'line\n' * 30000
+                continue
             assert large_replies == ['Large edit verified.'], (label, large_replies)
             assert (large_repo / 'big.txt').read_text().endswith('tail\n')
         # A window reopened mid-stream gets the text streamed so far and an event

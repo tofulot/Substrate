@@ -160,6 +160,55 @@ fn exclude(excluded: &mut Vec<ExcludedPath>, path: String, reason: &str) {
         });
     }
 }
+/// Sizes and modification times of the files the inventory walks, for
+/// noticing changes to files whose content the snapshot skips (too large,
+/// binary and so on) when Git can't report them. Reads no file content.
+/// Returns the stamp and whether the walk stopped at its entry limit, in which
+/// case changes beyond it can't be seen. Call on spawn_blocking.
+pub fn metadata_stamp(root: &Path, cancel: &CancellationToken) -> Result<(String, bool)> {
+    use std::fmt::Write;
+    let root = root.canonicalize()?;
+    let walk = ignore::WalkBuilder::new(&root)
+        .hidden(false)
+        .follow_links(false)
+        .git_global(false)
+        .require_git(false)
+        .sort_by_file_path(|a, b| a.cmp(b))
+        .filter_entry(move |entry| {
+            entry.depth() == 0
+                || !entry.file_type().is_some_and(|ft| ft.is_dir())
+                || !OMIT_DIRS.contains(&entry.file_name().to_string_lossy().as_ref())
+        })
+        .build();
+    let mut stamp = String::new();
+    for (count, entry) in walk.enumerate() {
+        ensure!(!cancel.is_cancelled(), "Interrupted");
+        if count >= MAX_ENTRIES {
+            return Ok((hash(stamp.as_bytes()), true));
+        }
+        let Ok(entry) = entry else {
+            return Ok((hash(stamp.as_bytes()), true));
+        };
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_nanos());
+        let _ = write!(
+            stamp,
+            "{}\0{}\0{modified}\0",
+            entry.path().strip_prefix(&root)?.to_string_lossy(),
+            metadata.len()
+        );
+    }
+    Ok((hash(stamp.as_bytes()), false))
+}
 /// Bounded scan before either provider sees source. Call on spawn_blocking.
 pub fn inventory(root: &Path, cancel: &CancellationToken) -> Result<Inventory> {
     ensure!(

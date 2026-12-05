@@ -402,21 +402,38 @@ pub async fn run(
 /// leaves out (too large, binary, past the scan limit) still counts.
 async fn inventory_digest(root: &std::path::Path, cancel: &CancellationToken) -> Result<String> {
     let scan_root = root.to_path_buf();
-    let cancel = cancel.clone();
+    let scan_cancel = cancel.clone();
     let digest = tokio::task::spawn_blocking(move || {
-        agent_context::inventory(&scan_root, &cancel).map(|inventory| inventory.digest)
+        agent_context::inventory(&scan_root, &scan_cancel).map(|inventory| inventory.digest)
     })
     .await??;
-    Ok(workspace_revision(
-        &digest,
-        git_change_stamp(root).await.as_deref(),
-    ))
+    let (stamp, _) = change_stamp(root, cancel).await;
+    Ok(workspace_revision(&digest, stamp.as_deref()))
 }
 
-fn workspace_revision(inventory_digest: &str, git_stamp: Option<&str>) -> String {
-    match git_stamp {
+fn workspace_revision(inventory_digest: &str, stamp: Option<&str>) -> String {
+    match stamp {
         Some(stamp) => agent_context::hash(format!("{inventory_digest}\0{stamp}").as_bytes()),
         None => inventory_digest.to_owned(),
+    }
+}
+
+/// What changed in the workspace beyond the snapshot's content: Git's view
+/// when the workspace is in a repository, otherwise the size and modification
+/// time of every scanned file. The flag is true when neither can see every
+/// file, so a shell command has to be treated as a possible edit.
+async fn change_stamp(
+    root: &std::path::Path,
+    cancel: &CancellationToken,
+) -> (Option<String>, bool) {
+    if let Some(stamp) = git_change_stamp(root).await {
+        return (Some(stamp), false);
+    }
+    let root = root.to_path_buf();
+    let cancel = cancel.clone();
+    match tokio::task::spawn_blocking(move || agent_context::metadata_stamp(&root, &cancel)).await {
+        Ok(Ok((stamp, truncated))) => (Some(stamp), truncated),
+        _ => (None, true),
     }
 }
 
@@ -459,25 +476,6 @@ async fn git_change_stamp(root: &std::path::Path) -> Option<String> {
         stamp.push('\0');
     }
     Some(stamp)
-}
-
-/// Whether the snapshot scan may have missed a changed source file and Git
-/// can't fill the gap, so a shell command must be treated as an edit.
-fn scan_incomplete(manifest: &agent_protocol::ContextSnapshot, git_available: bool) -> bool {
-    !git_available
-        && (manifest.truncated
-            || manifest.excluded.iter().any(|excluded| {
-                matches!(
-                    excluded.reason.as_str(),
-                    "file exceeds 128 KiB"
-                        | "scan byte limit"
-                        | "file grew beyond limit"
-                        | "binary"
-                        | "non-UTF-8 content"
-                        | "unreadable"
-                        | "private key material"
-                )
-            }))
 }
 
 #[derive(Default)]
@@ -637,7 +635,7 @@ async fn loop_run(
             }),
         )
         .await?;
-        let git_stamp = git_change_stamp(&root).await;
+        let (stamp, stamp_incomplete) = change_stamp(&root, cancel).await;
         let digest = &workspace_revision(
             &packet
                 .manifest
@@ -645,15 +643,14 @@ async fn loop_run(
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Missing workspace inventory for verification"))?
                 .inventory_digest,
-            git_stamp.as_deref(),
+            stamp.as_deref(),
         );
         let baseline = initial_digest.get_or_insert_with(|| digest.clone());
         if verification.revision != *digest {
             review.seen.clear();
             review.stalled_turns = 0;
         }
-        verification.required |= shell_ran
-            && (digest != baseline || scan_incomplete(&packet.manifest, git_stamp.is_some()));
+        verification.required |= shell_ran && (digest != baseline || stamp_incomplete);
         npm_verification.required =
             check_new_npm_app && agent_tools::npm_start_script(&root).await.is_some();
         verification.ensure_revision(digest);
