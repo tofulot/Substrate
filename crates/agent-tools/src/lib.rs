@@ -226,22 +226,40 @@ pub async fn apply(root: &Path, p: &Preview) -> Result<Value> {
     }
     // Validate again after creating parents to catch external symlink changes.
     let file = resolve(root, &p.path)?;
-    let temp = file.with_file_name(format!(".substrate-{}", uuid::Uuid::new_v4()));
-    tokio::fs::write(&temp, &p.after).await?;
     if p.existed == Some(false) {
-        // Link rather than rename so a file that appears in the meantime is
-        // never overwritten: hard_link fails if the destination exists.
-        let linked = tokio::fs::hard_link(&temp, &file).await;
-        let _ = tokio::fs::remove_file(&temp).await;
-        if let Err(error) = linked {
-            ensure!(
-                error.kind() != std::io::ErrorKind::AlreadyExists,
-                "A file appeared at this path since approval was requested; edit cancelled"
-            );
+        // create_new fails if the destination exists, so a file that appears
+        // in the meantime is never overwritten. It needs no hard-link
+        // support, which exFAT, FAT and some network shares lack.
+        use tokio::io::AsyncWriteExt;
+        let mut created = match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)
+            .await
+        {
+            Ok(created) => created,
+            Err(error) => {
+                ensure!(
+                    error.kind() != std::io::ErrorKind::AlreadyExists,
+                    "A file appeared at this path since approval was requested; edit cancelled"
+                );
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = async {
+            created.write_all(p.after.as_bytes()).await?;
+            created.flush().await
+        }
+        .await
+        {
+            drop(created);
+            let _ = tokio::fs::remove_file(&file).await;
             return Err(error.into());
         }
         return Ok(json!({"path":p.path,"bytes":p.after.len(),"applied":true}));
     }
+    let temp = file.with_file_name(format!(".substrate-{}", uuid::Uuid::new_v4()));
+    tokio::fs::write(&temp, &p.after).await?;
     if let Ok(metadata) = tokio::fs::metadata(&file).await {
         tokio::fs::set_permissions(&temp, metadata.permissions()).await?;
     }
