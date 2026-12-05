@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sqlite3
 import sys
@@ -96,6 +97,14 @@ class Model(BaseHTTPRequestHandler):
                 assert all('bytes omitted' in m['content'] for m in outputs)
                 assert 'may omit older turns' in messages[0]['content']
                 events = [{"choices": [{"delta": {"content": "Continued after large reads."}}]}]
+        elif task.startswith('readonly_required'):
+            # Answers without editing; runs the required command only when told to.
+            required = re.search(r'The required check commands are (\[.*?\])\.', messages[0]['content'])
+            if task == 'readonly_required_omit' or not required or outputs:
+                events = [{"choices": [{"delta": {"content": "Read-only answer."}, "finish_reason": None}]}]
+            else:
+                events = call('run_check', {'command': json.loads(required.group(1))[0],
+                                            'purpose': 'Run the caller-required check'})
         elif task == 'review_once':
             if not outputs:
                 assert body['reasoning_effort'] == 'medium'
@@ -503,6 +512,27 @@ def main():
         assert [m['tool']['status'] for m in behavior_messages
                 if m.get('tool', {}).get('name') == 'run_check'] == ['failed', 'completed', 'completed', 'completed']
         assert not any('False completion.' in json.dumps(e) for e in client.events)
+        # Caller-required checks gate completion even when nothing was edited.
+        for task, command, outcome in [('readonly_required', 'test -f hello.txt', 'agent.completed'),
+                                       ('readonly_required_fail', 'test -f missing-required.txt', 'agent.failed'),
+                                       ('readonly_required_omit', 'test -f hello.txt', 'agent.failed')]:
+            readonly = client.rpc('session.create', project=str(repo))['id']
+            for_readonly = lambda params: params.get('session_id') == readonly
+            client.rpc('agent.start', session_id=readonly, task=task, required_checks=[command])
+            if task != 'readonly_required_omit':
+                approval = client.wait('tool.approval.required', for_readonly)['tool']
+                assert approval['name'] == 'run_check'
+                assert approval['arguments']['command'] == command
+                client.rpc('tool.approve', session_id=readonly, tool_id=approval['id'])
+            ended = client.wait_event({'agent.completed', 'agent.failed'}, for_readonly)
+            assert ended['method'] == outcome, ended
+            if task == 'readonly_required_fail':
+                assert 'The check failed (exit code 1).' in ended['params']['message'], ended
+            if task == 'readonly_required_omit':
+                assert 'required checks passed' in ended['params']['message'], ended
+            replies = [m['content'] for m in client.rpc('session.resume', session_id=readonly)['messages']
+                       if m['role'] == 'assistant']
+            assert replies == (['Read-only answer.'] if outcome == 'agent.completed' else []), replies
         # Same-turn and later-turn edits use approved bytes even outside the snapshot.
         chain_repo = directory / 'chained-edits'
         chain_repo.mkdir()
