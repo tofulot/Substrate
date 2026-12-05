@@ -1,4 +1,5 @@
 use agent_protocol::Preview;
+use agent_protocol::policy;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -79,7 +80,15 @@ pub async fn read(root: &Path, path: &str) -> Result<String> {
 }
 async fn read_for_model(root: &Path, args: &Value) -> Result<Value> {
     let path = string(args, "path")?;
+    ensure!(
+        !policy::sensitive_path(Path::new(path)),
+        "{path} is excluded by the sensitive-source policy. Ask the user for any value you need from it."
+    );
     let content = read(root, path).await?;
+    ensure!(
+        !policy::contains_private_key(&content),
+        "{path} contains private key material and is excluded by the sensitive-source policy."
+    );
     if args.get("start_line").is_none() && args.get("end_line").is_none() {
         return Ok(json!({"content":content}));
     }
@@ -231,8 +240,54 @@ impl Drop for ProcessGroup {
         }
     }
 }
+/// Decodes UTF-8 across read boundaries, holding back an incomplete trailing
+/// sequence until the next chunk arrives. Invalid bytes become U+FFFD.
+#[derive(Default)]
+struct Utf8Stream {
+    pending: Vec<u8>,
+}
+impl Utf8Stream {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut text = String::new();
+        let mut rest = self.pending.as_slice();
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    rest = &[];
+                    break;
+                }
+                Err(error) => {
+                    let (valid, after) = rest.split_at(error.valid_up_to());
+                    // from_utf8 reported this prefix as valid.
+                    text.push_str(std::str::from_utf8(valid).unwrap_or_default());
+                    match error.error_len() {
+                        Some(len) => {
+                            text.push(char::REPLACEMENT_CHARACTER);
+                            rest = &after[len..];
+                        }
+                        // Incomplete sequence at the end: wait for more bytes.
+                        None => {
+                            rest = after;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.pending = rest.to_vec();
+        text
+    }
+    fn finish(&mut self) -> String {
+        let text = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        text
+    }
+}
 async fn drain<R: AsyncRead + Unpin>(mut pipe: R, tx: mpsc::Sender<String>) -> Result<String> {
     let mut output = Vec::new();
+    let mut live = Utf8Stream::default();
     let mut buf = [0u8; 4096];
     loop {
         let n = pipe.read(&mut buf).await?;
@@ -242,10 +297,15 @@ async fn drain<R: AsyncRead + Unpin>(mut pipe: R, tx: mpsc::Sender<String>) -> R
         if output.len() < 64 * 1024 {
             let take = n.min(64 * 1024 - output.len());
             output.extend_from_slice(&buf[..take]);
-            let _ = tx
-                .send(String::from_utf8_lossy(&buf[..take]).to_string())
-                .await;
+            let text = live.push(&buf[..take]);
+            if !text.is_empty() {
+                let _ = tx.send(text).await;
+            }
         }
+    }
+    let tail = live.finish();
+    if !tail.is_empty() {
+        let _ = tx.send(tail).await;
     }
     Ok(String::from_utf8_lossy(&output).to_string())
 }
@@ -375,6 +435,11 @@ pub const WORKSPACE_DIFF: &[&str] = &[
     "--",
     ".",
 ];
+/// The workspace diff against HEAD with sensitive files left out, for any
+/// diff that is sent to a provider.
+pub async fn workspace_diff(root: &Path) -> Result<String> {
+    Ok(policy::filter_diff(&git(root, WORKSPACE_DIFF).await?))
+}
 /// Changes inside the workspace folder, with workspace-relative paths. When
 /// the workspace is a subdirectory of a repository, sibling changes are left
 /// out and Git's repository-relative paths are rewritten.
@@ -416,8 +481,6 @@ pub async fn changes(root: &Path) -> Result<Value> {
     }
     Ok(json!(changes))
 }
-/// HEAD and working-tree text for the Changes diff. A renamed or copied file
-/// compares its source path in HEAD against the new working file.
 /// One side of a diff. Only `text` carries content; the others say why there
 /// is none, so a missing side is never confused with an empty file.
 fn diff_side(bytes: Option<std::io::Result<Vec<u8>>>, size: Option<u64>) -> (Value, &'static str) {
@@ -610,6 +673,42 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
     }
     Ok(())
 }
+/// Drop ripgrep `--null` result lines from files the sensitive-source policy
+/// excludes, by path or by private key content, and restore the usual
+/// `path:line` layout.
+fn filter_search_output(root: &Path, text: &str) -> String {
+    let mut allowed = std::collections::HashMap::<String, bool>::new();
+    let mut out = String::new();
+    for line in text.lines() {
+        match line.split_once('\0') {
+            Some((path, rest)) => {
+                let relative = path.strip_prefix("./").unwrap_or(path);
+                let ok = *allowed.entry(relative.to_owned()).or_insert_with(|| {
+                    !policy::sensitive_path(Path::new(relative))
+                        && std::fs::read(root.join(relative)).is_ok_and(|bytes| {
+                            !policy::contains_private_key(&String::from_utf8_lossy(&bytes))
+                        })
+                });
+                if !ok {
+                    continue;
+                }
+                // ripgrep separates a match's line number with ':' and a
+                // context line's with '-'; use the same before the path.
+                let separator = rest
+                    .chars()
+                    .find(|c| !c.is_ascii_digit())
+                    .filter(|c| *c == '-')
+                    .unwrap_or(':');
+                out.push_str(path);
+                out.push(separator);
+                out.push_str(rest);
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
 pub async fn execute(
     root: &Path,
     name: &str,
@@ -624,7 +723,7 @@ pub async fn execute(
         "list_files" => entries(root, string(args, "path")?).await,
         "web_search" => web.search(string(args, "query")?, cancel).await,
         "fetch_url" => web.fetch(string(args, "url")?, cancel).await,
-        "git_diff" => Ok(json!(git(root, WORKSPACE_DIFF).await?)),
+        "git_diff" => Ok(json!(workspace_diff(root).await?)),
         "execute_command" | "run_check" => {
             command(root, string(args, "command")?, cancel, output).await
         }
@@ -640,11 +739,8 @@ pub async fn execute(
                 !Path::new(path)
                     .components()
                     .chain(scoped.components())
-                    .any(|part| {
-                        let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
-                        name == ".git" || name.starts_with(".env") || name.ends_with(".pem")
-                    }),
-                "Search path is excluded"
+                    .any(|part| policy::sensitive_path(Path::new(part.as_os_str()))),
+                "Search path is excluded by the sensitive-source policy"
             );
             let context = args["context_lines"].as_u64().unwrap_or(0).to_string();
             let mode = if args["mode"] == "regex" {
@@ -670,6 +766,9 @@ pub async fn execute(
                         "!.env*",
                         "--glob",
                         "!*.pem",
+                        // Separate the path with NUL so results can be
+                        // filtered by the sensitive-source policy below.
+                        "--null",
                         mode,
                         "--context",
                         &context,
@@ -689,7 +788,12 @@ pub async fn execute(
                 String::from_utf8_lossy(&result.stderr)
             );
             let text = String::from_utf8_lossy(&result.stdout);
-            Ok(json!(text.chars().take(24_000).collect::<String>()))
+            Ok(json!(
+                filter_search_output(root, &text)
+                    .chars()
+                    .take(24_000)
+                    .collect::<String>()
+            ))
         }
         _ => bail!("Unsupported tool"),
     }
@@ -697,6 +801,55 @@ pub async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_output_keeps_a_character_split_across_reads() {
+        let mut stream = Utf8Stream::default();
+        let bytes = "café".as_bytes();
+        let (first, second) = bytes.split_at(bytes.len() - 1);
+        assert_eq!(stream.push(first), "caf");
+        assert_eq!(stream.push(second), "é");
+        assert_eq!(stream.finish(), "");
+        // A four-byte character split one byte at a time.
+        let emoji = "🦀".as_bytes();
+        let mut text = String::new();
+        for byte in emoji {
+            text.push_str(&stream.push(std::slice::from_ref(byte)));
+        }
+        assert_eq!(text, "🦀");
+    }
+
+    #[test]
+    fn live_output_replaces_invalid_bytes_without_waiting() {
+        let mut stream = Utf8Stream::default();
+        assert_eq!(stream.push(b"a\xffb"), "a\u{FFFD}b");
+        // A truncated sequence followed by ASCII is invalid, not incomplete.
+        assert_eq!(stream.push(b"\xc3x"), "\u{FFFD}x");
+        // A truncated sequence left at end of stream is flushed as a replacement.
+        assert_eq!(stream.push(b"\xe2\x82"), "");
+        assert_eq!(stream.finish(), "\u{FFFD}");
+    }
+
+    #[tokio::test]
+    async fn drain_streams_split_characters_intact() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let (tx, mut rx) = mpsc::channel(16);
+        let task = tokio::spawn(drain(reader, tx));
+        let bytes = "é".as_bytes();
+        writer.write_all(&bytes[..1]).await.unwrap();
+        writer.flush().await.unwrap();
+        tokio::task::yield_now().await;
+        writer.write_all(&bytes[1..]).await.unwrap();
+        drop(writer);
+        let saved = task.await.unwrap().unwrap();
+        let mut live = String::new();
+        while let Some(chunk) = rx.recv().await {
+            live.push_str(&chunk);
+        }
+        assert_eq!(live, "é");
+        assert_eq!(saved, "é");
+    }
+
     fn git_sync(root: &Path, args: &[&str]) {
         let status = std::process::Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
@@ -820,6 +973,77 @@ mod tests {
 
         let diff = changed_file(&root, "image.bin", None).await.unwrap();
         assert_eq!(side(&diff), ("binary".into(), "binary".into()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_tools_apply_the_sensitive_source_policy() {
+        let root = root();
+        git_sync(&root, &["init", "-q"]);
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(root.join("app.txt"), "needle public\n").unwrap();
+        std::fs::write(root.join(".env"), "needle SYNTHETIC_ENV_SECRET\n").unwrap();
+        std::fs::write(
+            root.join("config/server.key"),
+            "needle SYNTHETIC_KEYFILE_SECRET\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("notes.txt"),
+            "-----BEGIN PRIVATE KEY-----\nneedle SYNTHETIC_BLOCK_SECRET\n",
+        )
+        .unwrap();
+        git_sync(&root, &["add", "-f", "."]);
+        git_sync(&root, &["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("app.txt"), "needle changed\n").unwrap();
+        std::fs::write(root.join(".env"), "needle SYNTHETIC_ENV_SECRET_2\n").unwrap();
+
+        for path in [".env", "config/server.key", "notes.txt"] {
+            let error = read_for_model(&root, &json!({"path":path}))
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("sensitive-source policy"),
+                "{error}"
+            );
+        }
+        assert!(
+            read_for_model(&root, &json!({"path":"app.txt"}))
+                .await
+                .is_ok()
+        );
+
+        let web = WebTools::new("").unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let search = execute(
+            &root,
+            "search_repository",
+            &json!({"query":"needle","context_lines":1}),
+            &web,
+            &CancellationToken::new(),
+            tx.clone(),
+        )
+        .await
+        .unwrap()
+        .to_string();
+        assert!(search.contains("app.txt:1:needle changed"), "{search}");
+        assert!(!search.contains("SYNTHETIC"), "{search}");
+        assert!(!search.contains('\0'));
+
+        let diff = execute(
+            &root,
+            "git_diff",
+            &json!({}),
+            &web,
+            &CancellationToken::new(),
+            tx,
+        )
+        .await
+        .unwrap()
+        .to_string();
+        assert!(diff.contains("needle changed"), "{diff}");
+        assert!(!diff.contains("SYNTHETIC"), "{diff}");
+        assert!(diff.contains("sensitive-source policy: .env"), "{diff}");
         std::fs::remove_dir_all(root).unwrap();
     }
 

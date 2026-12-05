@@ -50,6 +50,7 @@ import ToolCard from "./components/ToolCard";
 import type { Preview } from "./view-types";
 
 // The harness accepts tasks of at most this many UTF-8 bytes.
+const MAX_TASK_BYTES = 64_000;
 
 // Explain a diff side that has no text, instead of showing it as empty.
 function diffProblem(preview: Preview | null): string | null {
@@ -67,7 +68,6 @@ function diffProblem(preview: Preview | null): string | null {
     .map(([side, state]) => `${side} ${reasons[state!]}.`);
   return problems.length ? problems.join(" ") : null;
 }
-const MAX_TASK_BYTES = 64_000;
 
 const CodeView = lazy(() => import("./components/CodeView"));
 const Insights = lazy(() => import("./components/Insights"));
@@ -969,7 +969,9 @@ export default function App() {
                         <CodeView
                           path={selected?.path || filePath}
                           content={selected?.after ?? fileContent ?? ""}
-                          before={selected?.before}
+                          before={
+                            selected ? (selected.before ?? "") : undefined
+                          }
                         />
                       </Suspense>
                     </div>

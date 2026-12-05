@@ -3,7 +3,7 @@ use anyhow::Result;
 use sqlx::{Row, SqlitePool, sqlite::SqliteConnectOptions};
 use std::collections::BTreeMap;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 #[derive(Clone)]
@@ -15,6 +15,41 @@ pub fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+/// Exclusive ownership of a session database for the life of one harness.
+/// Crash recovery rewrites running jobs, so it must only run in the process
+/// that owns the database; the OS releases the lock when that process exits.
+pub struct DatabaseLock {
+    _file: std::fs::File,
+}
+
+/// Lock `<database>.lock`, waiting up to `wait` for a previous harness that is
+/// still shutting down. Fails if another live harness owns the database.
+pub async fn lock_database(database: &Path, wait: std::time::Duration) -> Result<DatabaseLock> {
+    if let Some(parent) = database.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let mut name = database.as_os_str().to_owned();
+    name.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(PathBuf::from(name))?;
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(DatabaseLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "Another Substrate harness is already using {}",
+                database.display()
+            ),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
 }
 impl Storage {
     pub async fn open(path: &Path) -> Result<Self> {
@@ -266,6 +301,19 @@ mod tests {
     use super::*;
     use agent_protocol::{Message, ToolActivity};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn database_lock_is_exclusive_until_released() {
+        let root = std::env::temp_dir().join(format!("substrate-storage-{}", uuid::Uuid::new_v4()));
+        let db = root.join("data.db");
+        let wait = std::time::Duration::from_millis(300);
+        let first = lock_database(&db, wait).await.unwrap();
+        let error = lock_database(&db, wait).await.err().unwrap();
+        assert!(error.to_string().contains("already using"), "{error}");
+        drop(first);
+        let _second = lock_database(&db, wait).await.unwrap();
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
 
     #[tokio::test]
     async fn bundled_sqlite_includes_the_rustsec_2026_0459_fix() {

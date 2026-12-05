@@ -6,6 +6,6 @@ export interface Preview {
   before_state?: DiffSideState;
   after_state?: DiffSideState;
   original_path?: string | null;
-  before: string;
-  after: string;
+  before: string | null;
+  after: string | null;
 }
