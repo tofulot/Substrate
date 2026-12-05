@@ -106,6 +106,24 @@ class Model(BaseHTTPRequestHandler):
             else:
                 events = call('run_check', {'command': json.loads(required.group(1))[0],
                                             'purpose': 'Run the caller-required check'})
+        elif task == 'large_read_plain':
+            # Reads a file too large for the snapshot with a shell command, then answers.
+            if not outputs:
+                events = call('execute_command', {'command': 'wc -l big.txt'})
+            else:
+                events = [{"choices": [{"delta": {"content": "Large read answered."}}]}]
+        elif task.startswith('large_edit'):
+            # Edits a file too large for the snapshot, then tries to finish early.
+            if not outputs:
+                events = call('execute_command', {'command': "printf 'tail\\n' >> big.txt"})
+            elif len(outputs) == 1 and 'previous answer was withheld' not in messages[0]['content']:
+                events = [{"choices": [{"delta": {"content": "Unverified large edit."}}]}]
+            elif len(outputs) == 1:
+                assert 'Verification is incomplete' in messages[0]['content']
+                events = call('run_check', {'command': 'grep -q tail big.txt',
+                                            'purpose': 'The appended line is present'})
+            else:
+                events = [{"choices": [{"delta": {"content": "Large edit verified."}}]}]
         elif task == 'review_once':
             if not outputs:
                 assert body['reasoning_effort'] == 'medium'
@@ -558,6 +576,37 @@ def main():
             replies = [m['content'] for m in client.rpc('session.resume', session_id=readonly)['messages']
                        if m['role'] == 'assistant']
             assert replies == (['Read-only answer.'] if outcome == 'agent.completed' else []), replies
+        # A shell edit to a tracked file too large for the snapshot still needs
+        # verification; without Git, skipped files are stamped by size and mtime.
+        # A read-only command in a plain folder with a large file needs no check.
+        for label, use_git in [('large_edit_git', True), ('large_edit_plain', False),
+                               ('large_read_plain', False)]:
+            large_repo = directory / label
+            large_repo.mkdir()
+            (large_repo / 'big.txt').write_text('line\n' * 30000)
+            (large_repo / 'small.txt').write_text('small')
+            if use_git:
+                git_env = dict(os.environ, GIT_AUTHOR_NAME='Fixture', GIT_AUTHOR_EMAIL='fixture@example.invalid',
+                               GIT_COMMITTER_NAME='Fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid')
+                for args in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'Initial']):
+                    subprocess.run(['git', *args], cwd=large_repo, check=True, env=git_env)
+            large = client.rpc('session.create', project=str(large_repo))['id']
+            for_large = lambda params: params.get('session_id') == large
+            client.rpc('agent.start', session_id=large, task=label)
+            names = ['execute_command'] if label == 'large_read_plain' else ['execute_command', 'run_check']
+            for name in names:
+                approval = client.wait('tool.approval.required', for_large)['tool']
+                assert approval['name'] == name, (label, approval['name'])
+                client.rpc('tool.approve', session_id=large, tool_id=approval['id'])
+            client.wait('agent.completed', for_large)
+            large_replies = [m['content'] for m in client.rpc('session.resume', session_id=large)['messages']
+                             if m['role'] == 'assistant']
+            if label == 'large_read_plain':
+                assert large_replies == ['Large read answered.'], (label, large_replies)
+                assert large_repo.joinpath('big.txt').read_text() == 'line\n' * 30000
+                continue
+            assert large_replies == ['Large edit verified.'], (label, large_replies)
+            assert (large_repo / 'big.txt').read_text().endswith('tail\n')
         # Same-turn and later-turn edits use approved bytes even outside the snapshot.
         chain_repo = directory / 'chained-edits'
         chain_repo.mkdir()
