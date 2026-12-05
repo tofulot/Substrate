@@ -24,7 +24,9 @@ Run the packaging commands on the target Mac architecture. The app bundle includ
 ```sh
 bash scripts/install-ci-ripgrep.sh
 SUBSTRATE_RG="$PWD/.cache/substrate-ripgrep/ripgrep-15.2.0-aarch64-apple-darwin/rg" npm run dist:mac
-``` The app is unsigned and unnotarized with the current packaging configuration.
+```
+
+The app is unsigned and unnotarized with the current packaging configuration.
 
 On Apple Silicon, open the unpacked app with `open release/mac-arm64/Substrate.app`.
 
