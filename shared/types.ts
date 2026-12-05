@@ -30,6 +30,8 @@ export interface Message {
 }
 export interface Session {
   running?: boolean;
+  /** From session.resume: events with a higher seq came after this state. */
+  event_seq?: number;
   approval_mode?: ApprovalMode;
   id: string;
   project: string;

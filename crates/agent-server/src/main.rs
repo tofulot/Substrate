@@ -252,9 +252,16 @@ impl Server {
             }
             "session.list" => Ok(serde_json::to_value(self.storage.list().await?)?),
             "session.resume" => {
+                // Read in this order so that every event a client must replay
+                // has a seq above event_seq: saved messages, then the event
+                // log, then whether the job is still running.
                 let session = self.storage.get(str_arg(p, "session_id")?).await?;
+                let live = self.runtime.live_state(&session.id).await;
                 let jobs = self.runtime.jobs.lock().await;
                 let job = jobs.get(&session.id);
+                let streamed = live.message.filter(|(id, _)| {
+                    job.is_some() && !session.messages.iter().any(|message| &message.id == id)
+                });
                 let mut result = serde_json::to_value(session)?;
                 if let Some(messages) = result["messages"].as_array_mut() {
                     for message in messages {
@@ -263,7 +270,14 @@ impl Server {
                         }
                     }
                 }
+                // Text already streamed in the current turn, not yet saved.
+                if let Some((id, content)) = streamed
+                    && let Some(messages) = result["messages"].as_array_mut()
+                {
+                    messages.push(json!({"id":id,"role":"assistant","content":content}));
+                }
                 result["running"] = json!(job.is_some());
+                result["event_seq"] = json!(live.seq);
                 if let Some(job) = job {
                     result["approval_mode"] = json!(*job.approval_mode.borrow());
                 }
